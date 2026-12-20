@@ -23,7 +23,8 @@ CITY = CFG.get('city', 'Bengaluru')
 LAT, LON = CFG.get('lat', 12.97), CFG.get('lon', 77.59)     # for weather
 EARBUDS_MAC = CFG.get('earbuds_mac', '')                     # optional: Bluetooth earbuds to show on the laptop card
 EARBUDS_JSON = os.path.expanduser(CFG.get('earbuds_battery_json', ''))  # optional: {"left","right","case"} written by another script
-GOA_ACCOUNT = CFG.get('goa_account', '')                     # optional: GNOME Online Accounts path; auto-detected if empty
+GOA_ACCOUNT = CFG.get('goa_account', '')
+DIGEST_SUBJECT = CFG.get('digest_subject', 'HN Digest')     # a daily email you send yourself, forwarded to Telegram                     # optional: GNOME Online Accounts path; auto-detected if empty
 DOWNLOADS = os.path.expanduser('~/Downloads/Telegram')
 OLLAMA, MODEL = 'http://127.0.0.1:11434', 'qwen2.5:3b'
 REMIND_MIN = 10            # minutes before an event
@@ -502,6 +503,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
         '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
         '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
+        '📰 <code>digest</code> <i>(today\'s tech news; also arrives by itself each morning)</i>\n'
         '📎 <code>send me dbms notes</code> <i>(finds the file on the laptop)</i>\n'
         '🎙 hold the mic and just say it: <i>“remind me at 6 to call mom”</i>\n'
         '↩️ <code>undo</code> · 📥 send a photo/file to save it on the laptop</blockquote>\n'
@@ -984,6 +986,10 @@ def handle(text):
         return card('💸', f'₹{amt:,.0f}', esc(cat), [], f'₹{month:,.0f} spent this month')
     if re.match(r'^(received|incoming|credits?|payments?|transactions?|paid|debits?)\b', low) and not re.match(r'^paid \d', low):
         return payments_pic(low)
+    if low in ('digest', 'news', 'hn', 'tech news', 'hacker news'):
+        dg = latest_digest(3)
+        if not dg: return 'No digest email in the last 3 days.'
+        send_digest(dg); return ''
     if low in ('expenses', 'spending', 'money'):
         return expenses_text()
     if low in ('expenses last month', 'last month'):
@@ -1122,7 +1128,7 @@ def transcribe(f):
         except OSError: pass
 
 # ---------------- Axis Bank alert emails -> expenses (via the laptop's Google account) ----------------
-import imaplib, email as emaillib, subprocess
+import imaplib, email as emaillib, email.utils, subprocess
 def goa_google():
     """Path of the Google account signed in under Settings → Online Accounts."""
     if GOA_ACCOUNT: return GOA_ACCOUNT
@@ -1145,6 +1151,7 @@ def gmail():
                             '--method', 'org.freedesktop.DBus.Properties.GetAll', 'org.gnome.OnlineAccounts.Account'],
                            capture_output=True, text=True).stdout
     user = re.search(r"'Identity': <'([^']+)'>", props).group(1)
+    global MY_EMAIL; MY_EMAIL = user
     M = imaplib.IMAP4_SSL('imap.gmail.com', timeout=30)
     M.authenticate('XOAUTH2', lambda _: f'user={user}\x01auth=Bearer {tok}\x01\x01'.encode())
     M.select('"[Gmail]/All Mail"', readonly=True)
@@ -1284,6 +1291,61 @@ def on_callback(cb):
             parse_mode='HTML', text=card('💸', f"₹{e['amt']:,.0f}", esc(e['merchant'].title()), [f"🏷 <b>{label}</b> ✓"]))
     api('answerCallbackQuery', callback_query_id=cb['id'])
 
+MY_EMAIL = ''
+def digest_messages(text, date_label):
+    """Hacker News digest email (plain text) -> list of Telegram HTML messages."""
+    t = text.replace('\r\n', '\n')
+    items = re.findall(r'^(\d+)\. (.+?)\n\s+(\S+)\n\s*\n(.*?)\n\s*\n\s+(\d+) points? · (\d+) comments? · (\S+)', t, re.M | re.S)
+    if not items:
+        return [f'📰 <b>DAILY DIGEST</b>\n<blockquote expandable>{esc(t.strip()[:3800])}</blockquote>']
+    head = f'📰 <b>HACKER NEWS</b>   <i>{date_label} · {len(items)} stories</i>'
+    msgs, cur = [], head
+    for n, title, url, summ, pts, com, hn in items:
+        summ = re.sub(r'\s+', ' ', summ).strip()
+        block = (f'\n\n<b>{n}. <a href="{esc(url, quote=True)}">{esc(title.strip())}</a></b>'
+                 f'\n<blockquote expandable>{esc(summ)}</blockquote>'
+                 f'\n▲ {int(pts):,} · <a href="{esc(hn, quote=True)}">💬 {int(com):,} comments</a>')
+        if len(cur) + len(block) > 3900:
+            msgs.append(cur); cur = block.lstrip('\n')
+        else:
+            cur += block
+    msgs.append(cur)
+    return msgs
+
+def latest_digest(since_days=1):
+    M = gmail()
+    try:
+        since = (dt.date.today() - dt.timedelta(days=since_days)).strftime('%d-%b-%Y')
+        typ, d = M.search(None, f'(SINCE {since} FROM "{MY_EMAIL}" SUBJECT "{DIGEST_SUBJECT}")')
+        ids = d[0].split()
+        if not ids: return None
+        typ, m = M.fetch(ids[-1], '(BODY.PEEK[])')
+        msg = emaillib.message_from_bytes(m[0][1])
+        part = next((p for p in msg.walk() if p.get_content_type() == 'text/plain'), None)
+        if part is None:
+            part = next((p for p in msg.walk() if p.get_content_type() == 'text/html'), msg)
+            text = html.unescape(re.sub(r'<[^>]+>', '\n', part.get_payload(decode=True).decode(errors='ignore')))
+        else:
+            text = part.get_payload(decode=True).decode(errors='ignore')
+        sent = emaillib.utils.parsedate_to_datetime(msg['Date']).astimezone()
+        return {'id': msg['Message-ID'] or str(sent), 'sent': sent, 'text': text}
+    finally:
+        try: M.logout()
+        except Exception: pass
+
+def send_digest(dg):
+    for i, part in enumerate(digest_messages(dg['text'], dg['sent'].strftime('%a %d %b'))):
+        api('sendMessage', chat_id=owner(), text=part, parse_mode='HTML', disable_web_page_preview='true',
+            disable_notification='true' if i else 'false', reply_markup=KEYBOARD)
+
+def check_digest():
+    dg = latest_digest()
+    if not dg or dg['id'] in state.get('digest_seen', []):
+        return
+    state['digest_seen'] = state.get('digest_seen', [])[-30:] + [dg['id']]; save()
+    if (dt.datetime.now().astimezone() - dg['sent']).total_seconds() < 20 * 3600:   # don't replay old ones
+        send_digest(dg)
+
 def axis_loop():
     while True:
         try:
@@ -1294,6 +1356,10 @@ def axis_loop():
                          'New ones will show up here automatically. Send <code>expenses</code> to see the summary.')
         except Exception as e:
             log('axis error', e)
+        try:
+            if owner(): check_digest()
+        except Exception as e:
+            log('digest error', e)
         time.sleep(300)
 
 # ---------------- free local AI (Ollama) for normal sentences ----------------
@@ -1306,6 +1372,7 @@ rename <event words> to <new title>
 cancel <event words>
 received [today|yesterday|this week|this month] [name]   (money that came IN)
 payments [today|yesterday|this week] [name]   (all UPI payments in and out; "paid <name>" = what I paid someone)
+digest     (today's tech news / Hacker News digest)
 laptop     (laptop battery / charging / temperature / RAM)
 send me <file name words>     (find a file on the laptop and send it)
 remind <when> <what>    e.g. remind in 20 min to call mom / remind 6pm take clothes out

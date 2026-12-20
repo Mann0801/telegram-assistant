@@ -26,6 +26,7 @@ Everything runs locally. The only outside services are Telegram (the chat), Goog
 | 💻 **Laptop** | Battery, temperature, CPU, RAM, disk, Wi-Fi, the apps using the most, and connected devices. |
 | 📎 **Files** | `send me dbms report pdf` finds a file on the laptop and sends it. Send the bot a photo or file to save it on the laptop. |
 | 📝 **Notes & lists** | `note …`, `list groceries milk, eggs`, `got milk`. |
+| 📰 **Daily digest** | Forwards a digest email you send yourself every morning (e.g. a Hacker News digest) to Telegram as tidy, tap-to-expand stories. `digest` shows the latest one again. |
 | 🌤 **Weather** | Current weather plus today and tomorrow, and an umbrella warning in the morning summary. |
 | 🎙 **Voice notes** | Hold the mic and say anything. Transcribed on the laptop with Whisper, then handled like text. |
 | 🤖 **Plain English** | Anything that isn't an exact command goes to a small local model (qwen2.5 3B via Ollama), which turns it into a command. "did someone pay me today", "move the movie to 8", "what is 15% of 2400". |
@@ -48,7 +49,7 @@ Telegram app ⇄ Telegram servers ⇄ bot.py (on the laptop)
 1. `bot.py` long-polls Telegram. Messages sent while the laptop was off are kept by Telegram for 24 hours and answered when it comes back; "tomorrow" or "in 20 min" are read relative to when you sent them.
 2. A message is matched against exact commands first (instant). If nothing matches, the local model maps it to one of those commands. For maths, the model only writes the expression and the bot computes it.
 3. Calendar and tasks go through Evolution Data Server, so the bot uses the Google account already signed in under GNOME Settings → Online Accounts. No separate Google Cloud project is needed.
-4. Bank alerts are read from Gmail every 5 minutes (only mail from the bank's alert address).
+4. Bank alerts and the daily digest are read from Gmail every 5 minutes (only mail from the bank's alert address, and the digest you send yourself).
 5. Reminders, notes, lists and cash expenses are stored in `~/.config/telegram-assistant/data.json`.
 
 ## Requirements
@@ -84,6 +85,7 @@ Telegram app ⇄ Telegram servers ⇄ bot.py (on the laptop)
 | `city`, `lat`, `lon` | Weather location |
 | `earbuds_mac` | Bluetooth address of earbuds to show on the laptop card (optional) |
 | `earbuds_battery_json` | A JSON file with `left`/`right`/`case` battery levels written by another script (optional) |
+| `digest_subject` | Subject of the daily email (sent from your own address) to forward to Telegram; default `HN Digest` |
 | `goa_account` | GNOME Online Accounts object path; leave empty to auto-detect the Google account |
 
 ## Keeping it running
