@@ -1427,7 +1427,7 @@ def backfill_axis(since):
     return n
 
 def on_callback(cb):
-    kind, eid, cat = (cb.get('data') or '').split('|') + ['', '']
+    kind, eid, cat = ((cb.get('data') or '').split('|') + ['', ''])[:3]
     if kind == 'file':
         api('answerCallbackQuery', callback_query_id=cb['id'], text='Sending…')
         picks = state.get('file_pick', [])
