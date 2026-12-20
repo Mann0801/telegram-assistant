@@ -1,0 +1,1482 @@
+#!/usr/bin/python3 -I
+"""Telegram assistant: Google Calendar + Google Tasks through GNOME's accounts (EDS).
+Only answers its owner (the first chat that messages it). Token: ~/.config/telegram-assistant/token"""
+import datetime as dt, html, json, os, re, subprocess, sys, threading, time, urllib.parse, urllib.request
+import gi
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cards
+gi.require_version('EDataServer', '1.2'); gi.require_version('ECal', '2.0'); gi.require_version('ICalGLib', '3.0')
+from gi.repository import ECal, EDataServer, GLib, ICalGLib
+
+CONF = os.path.expanduser('~/.config/telegram-assistant')
+TOKEN = open(os.path.join(CONF, 'token')).read().strip()
+OWNER_F, STATE_F = os.path.join(CONF, 'owner'), os.path.join(CONF, 'state.json')
+API = f'https://api.telegram.org/bot{TOKEN}/'
+MORNING = (7, 30)          # daily summary time
+EVENING = (21, 0)          # tomorrow preview
+# personal settings live in ~/.config/telegram-assistant/config.json (see config.example.json)
+try:
+    CFG = json.load(open(os.path.join(CONF, 'config.json')))
+except (OSError, ValueError):
+    CFG = {}
+CITY = CFG.get('city', 'Bengaluru')
+LAT, LON = CFG.get('lat', 12.97), CFG.get('lon', 77.59)     # for weather
+EARBUDS_MAC = CFG.get('earbuds_mac', '')                     # optional: Bluetooth earbuds to show on the laptop card
+EARBUDS_JSON = os.path.expanduser(CFG.get('earbuds_battery_json', ''))  # optional: {"left","right","case"} written by another script
+GOA_ACCOUNT = CFG.get('goa_account', '')                     # optional: GNOME Online Accounts path; auto-detected if empty
+DOWNLOADS = os.path.expanduser('~/Downloads/Telegram')
+OLLAMA, MODEL = 'http://127.0.0.1:11434', 'qwen2.5:3b'
+REMIND_MIN = 10            # minutes before an event
+esc = html.escape
+SENT_AT = None   # set while handling a message: its send time, so "tomorrow" / "in 20 min" mean what you meant
+
+def now_ref():
+    return SENT_AT or dt.datetime.now().astimezone()
+
+def log(*a):
+    print(time.strftime('%F %T'), *a, flush=True)
+
+def api(method, **params):
+    data = urllib.parse.urlencode({k: (json.dumps(v) if isinstance(v, (list, dict)) else v)
+                                   for k, v in params.items()}).encode()
+    with urllib.request.urlopen(API + method, data, timeout=70) as r:
+        return json.load(r)
+
+class Pic:
+    """A reply drawn as a picture card. caption = short text for notifications/search."""
+    def __init__(self, spec, caption=''):
+        self.spec, self.caption = spec, caption
+
+def send_photo(png, caption='', markup=None):
+    boundary = '----tgbot' + os.urandom(8).hex(); parts = []
+    fields = [('chat_id', str(owner())), ('caption', caption), ('parse_mode', 'HTML')]
+    if markup: fields.append(('reply_markup', json.dumps(markup)))
+    for k, v in fields:
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="card.png"\r\n'
+                 f'Content-Type: image/png\r\n\r\n'.encode() + png + b'\r\n')
+    parts.append(f'--{boundary}--\r\n'.encode())
+    req = urllib.request.Request(API + 'sendPhoto', b''.join(parts), {'Content-Type': f'multipart/form-data; boundary={boundary}'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+
+def send(text):
+    if isinstance(text, Pic):
+        try:
+            return send_photo(cards.render(text.spec), text.caption, KEYBOARD)
+        except Exception as e:
+            log('card render/send failed', e); text = text.caption or 'Something went wrong drawing that card.'
+    try:
+        api('sendMessage', chat_id=owner(), text=text, parse_mode='HTML', disable_web_page_preview='true',
+            reply_markup=KEYBOARD)
+    except Exception as e:
+        log('send failed', e)
+
+def owner():
+    try:
+        return int(open(OWNER_F).read())
+    except Exception:
+        return None
+
+state = {}
+try:
+    state = json.load(open(STATE_F))
+except Exception:
+    pass
+def save():
+    json.dump(state, open(STATE_F, 'w'))
+
+DATA_F = os.path.join(CONF, 'data.json')
+data = {'notes': [], 'lists': {}, 'attendance': {}, 'expenses': [], 'reminders': []}
+try:
+    data.update(json.load(open(DATA_F)))
+except Exception:
+    pass
+lock = threading.Lock()
+def save_data():
+    with lock:
+        json.dump(data, open(DATA_F + '.tmp', 'w'), indent=1); os.replace(DATA_F + '.tmp', DATA_F)
+
+def push_undo(item):
+    state['undo'] = (state.get('undo', []) + [item])[-20:]; save()
+
+# ---------------- calendar (EDS) ----------------
+def to_local(t):
+    if t.is_date():
+        return dt.datetime(t.get_year(), t.get_month(), t.get_day()).astimezone(), True
+    if t.is_utc() or t.get_timezone() is not None:
+        t2 = t.clone(); t2.convert_to_zone_inplace(ICalGLib.Timezone.get_utc_timezone())
+        return dt.datetime(t2.get_year(), t2.get_month(), t2.get_day(), t2.get_hour(), t2.get_minute(),
+                           tzinfo=dt.timezone.utc).astimezone(), False
+    return dt.datetime(t.get_year(), t.get_month(), t.get_day(), t.get_hour(), t.get_minute()).astimezone(), False
+
+def events(start, end):
+    reg = EDataServer.SourceRegistry.new_sync(None); out = []
+    for src in reg.list_enabled(EDataServer.SOURCE_EXTENSION_CALENDAR):
+        try:
+            c = ECal.Client.connect_sync(src, ECal.ClientSourceType.EVENTS, 2, None)
+        except GLib.Error:
+            continue
+        found = []
+        try:
+            c.generate_instances_sync(int(start.timestamp()), int(end.timestamp()), None,
+                                      lambda comp, s, e, *_: found.append((comp, s, e)) or True)
+        except Exception:
+            continue
+        for comp, s, e in found:
+            ic = comp.get_icalcomponent() if hasattr(comp, 'get_icalcomponent') else comp
+            s, allday = to_local(s); e, _ = to_local(e)
+            out.append((s, e, allday, (ic.get_summary() or 'Untitled').strip(), (ic.get_location() or '').strip()))
+    seen, uniq = set(), []
+    for ev in sorted(out, key=lambda x: (not x[2], x[0])):
+        if (ev[0], ev[3]) not in seen:
+            seen.add((ev[0], ev[3])); uniq.append(ev)
+    return uniq
+
+def main_calendar():
+    reg = EDataServer.SourceRegistry.new_sync(None)
+    for src in reg.list_enabled(EDataServer.SOURCE_EXTENSION_CALENDAR):
+        if '@' in (src.get_display_name() or ''):
+            c = ECal.Client.connect_sync(src, ECal.ClientSourceType.EVENTS, 5, None)
+            if not c.is_readonly():
+                return c
+    raise RuntimeError('no writable Google calendar found')
+
+def ical_time(d, allday):
+    if allday:
+        t = ICalGLib.Time.new_null_time(); t.set_date(d.year, d.month, d.day); t.set_is_date(True); return t
+    return ICalGLib.Time.new_from_timet_with_zone(int(d.timestamp()), False, ICalGLib.Timezone.get_utc_timezone())
+
+def add_event(title, start, end, allday):
+    ic = ICalGLib.Component.new_vevent()
+    ic.set_summary(title)
+    ic.set_dtstart(ical_time(start, allday)); ic.set_dtend(ical_time(end, allday))
+    res = main_calendar().create_object_sync(ic, ECal.OperationFlags.NONE, None)
+    return res[1] if isinstance(res, tuple) else res
+
+def delete_event(uid):
+    main_calendar().remove_object_sync(uid, None, ECal.ObjModType.ALL, ECal.OperationFlags.NONE, None)
+
+def task_client():
+    reg = EDataServer.SourceRegistry.new_sync(None)
+    for src in reg.list_enabled(EDataServer.SOURCE_EXTENSION_TASK_LIST):
+        if src.get_extension(EDataServer.SOURCE_EXTENSION_TASK_LIST).get_backend_name() == 'gtasks':
+            c = ECal.Client.connect_sync(src, ECal.ClientSourceType.TASKS, 5, None)
+            if not c.is_readonly():
+                return c
+    raise RuntimeError('no Google Tasks list found')
+
+def add_task(title, due):
+    ic = ICalGLib.Component.new_vtodo(); ic.set_summary(title)
+    ic.set_status(ICalGLib.PropertyStatus.NEEDSACTION)
+    if due:
+        ic.set_due(ical_time(due, True))
+    c = task_client(); res = c.create_object_sync(ic, ECal.OperationFlags.NONE, None)
+    return res[1] if isinstance(res, tuple) else res
+
+def open_task_comps():
+    c = task_client(); _, comps = c.get_object_list_as_comps_sync('#t', None)
+    return c, [x.get_icalcomponent() for x in comps
+               if x.get_icalcomponent().get_status() != ICalGLib.PropertyStatus.COMPLETED]
+
+def set_task_status(ic, c, done):
+    ic.set_status(ICalGLib.PropertyStatus.COMPLETED if done else ICalGLib.PropertyStatus.NEEDSACTION)
+    c.modify_object_sync(ic, ECal.ObjModType.THIS, ECal.OperationFlags.NONE, None)
+
+def tasks():
+    reg = EDataServer.SourceRegistry.new_sync(None); out = []
+    for src in reg.list_enabled(EDataServer.SOURCE_EXTENSION_TASK_LIST):
+        if src.get_extension(EDataServer.SOURCE_EXTENSION_TASK_LIST).get_backend_name() != 'gtasks':
+            continue
+        try:
+            c = ECal.Client.connect_sync(src, ECal.ClientSourceType.TASKS, 5, None)
+            _, comps = c.get_object_list_as_comps_sync('#t', None)
+        except Exception:
+            continue
+        for comp in comps:
+            ic = comp.get_icalcomponent()
+            if ic.get_status() == ICalGLib.PropertyStatus.COMPLETED or not (ic.get_summary() or '').strip():
+                continue
+            due = ic.get_due()
+            d = None if due is None or due.is_null_time() else dt.date(due.get_year(), due.get_month(), due.get_day())
+            out.append((d, ic.get_summary().strip()))
+    return sorted(out, key=lambda t: (t[0] is None, t[0] or dt.date.max))
+
+# ---------------- natural-ish date parsing ----------------
+DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+
+def parse_when(text, want_parts=False):
+    """'DBMS lab friday 5pm for 2h' -> (title, start, end, allday) or None."""
+    s = ' ' + text.strip() + ' '; now = now_ref(); day = None; hm = None; dur = None
+    def cut(m):
+        nonlocal s; s = s[:m.start()] + ' ' + s[m.end():]
+    m = re.search(r'\bfor (\d+(?:\.\d+)?) ?(h|hr|hrs|hours?|m|min|mins|minutes?)\b', s, re.I)
+    if m:
+        n = float(m.group(1)); dur = dt.timedelta(hours=n) if m.group(2)[0].lower() == 'h' else dt.timedelta(minutes=n); cut(m)
+    s, hm, end_hm = take_range(s)
+    m = None if hm or end_hm else re.search(r'\b(?:at )?(\d{1,2})(?::|\.)(\d{2}) ?(am|pm)?\b|\b(?:at )?(\d{1,2}) ?(am|pm)\b|\bat (\d{1,2})\b', s, re.I)
+    if m:
+        if m.group(1):
+            h, mi, ap = int(m.group(1)), int(m.group(2)), m.group(3)
+        elif m.group(4):
+            h, mi, ap = int(m.group(4)), 0, m.group(5)
+        else:
+            h, mi, ap = int(m.group(6)), 0, None
+            if h < 8: h += 12                       # "at 5" means 5 pm
+        if ap and ap.lower() == 'pm' and h < 12: h += 12
+        if ap and ap.lower() == 'am' and h == 12: h = 0
+        if h < 24 and mi < 60:
+            hm = (h, mi); cut(m)
+    if re.search(r'\btonight\b', s, re.I):
+        day = now.date(); hm = hm or (20, 0); cut(re.search(r'\btonight\b', s, re.I))
+    for word, off in (('day after tomorrow', 2), ('tomorrow', 1), ('tmrw', 1), ('tmr', 1), ('today', 0)):
+        m = re.search(r'\b' + word + r'\b', s, re.I)
+        if m and day is None:
+            day = now.date() + dt.timedelta(days=off); cut(m)
+    m = re.search(r'\b(?:on |next |this )?(' + '|'.join(d[:3] + r'[a-z]*' for d in DAYS) + r')\b', s, re.I)
+    if m and day is None:
+        wd = [d[:3] for d in DAYS].index(m.group(1)[:3].lower())
+        ahead = (wd - now.weekday()) % 7 or 7
+        if 'next' in m.group(0).lower() and ahead < 7: ahead += 7 if (wd - now.weekday()) % 7 == 0 else 0
+        day = now.date() + dt.timedelta(days=ahead); cut(m)
+    m = re.search(r'\b(?:on )?(\d{1,2})(?:st|nd|rd|th)? (' + '|'.join(MONTHS) + r')[a-z]*\b|\b(?:on )?(' + '|'.join(MONTHS)
+                  + r')[a-z]* (\d{1,2})(?:st|nd|rd|th)?\b|\b(?:on )?(\d{1,2})/(\d{1,2})\b', s, re.I)
+    if m and day is None:
+        if m.group(1): d_, mo = int(m.group(1)), MONTHS.index(m.group(2).lower()[:3]) + 1
+        elif m.group(3): d_, mo = int(m.group(4)), MONTHS.index(m.group(3).lower()[:3]) + 1
+        else: d_, mo = int(m.group(5)), int(m.group(6))
+        try:
+            day = dt.date(now.year, mo, d_)
+            if day < now.date(): day = dt.date(now.year + 1, mo, d_)
+            cut(m)
+        except ValueError:
+            day = None
+    if want_parts:
+        return {'title': re.sub(r'\s+', ' ', s).strip(' ,-'), 'day': day, 'start': hm, 'end': end_hm, 'dur': dur}
+    if hm is None and end_hm:
+        return None
+    if day is None and hm is None:
+        return None
+    if end_hm and not dur:
+        dur = dt.timedelta(hours=end_hm[0] - hm[0], minutes=end_hm[1] - hm[1])
+    if day is None:
+        day = now.date()
+        if dt.time(*hm) <= now.time(): day += dt.timedelta(days=1)
+    title = re.sub(r'\s+', ' ', re.sub(r'\b(on|at)\s*$', '', s.strip(), flags=re.I)).strip(' ,-') or 'Event'
+    if hm is None:
+        start = dt.datetime.combine(day, dt.time()).astimezone()
+        return title, start, start + dt.timedelta(days=1), True
+    start = dt.datetime.combine(day, dt.time(*hm)).astimezone()
+    return title, start, start + (dur or dt.timedelta(hours=1)), False
+
+# ---------------- replies ----------------
+def card(icon, title, sub='', body=(), foot=''):
+    """One message 'card': bold title line, the content in a quote box, a small footer."""
+    out = f'{icon} <b>{esc(title.upper())}</b>' + (f'   <i>{sub}</i>' if sub else '')
+    if body:
+        out += '\n<blockquote>' + '\n'.join(body) + '</blockquote>'
+    if foot:
+        out += f'\n<i>{foot}</i>'
+    return out
+
+def event_lines(day, now=None):
+    now = now or dt.datetime.now().astimezone(); lines = []; marked = False
+    for s, e, allday, title, loc in day:
+        if allday:
+            lines.append(f'<code> all day </code> {esc(title)}'); continue
+        if e <= now:
+            lines.append(f'<code>  {s:%H:%M} </code> <s>{esc(title)}</s>')
+        elif not marked:
+            lines.append(f'<code>▸ {s:%H:%M} </code> <b>{esc(title)}</b>'); marked = True
+        else:
+            lines.append(f'<code>  {s:%H:%M} </code> {esc(title)}')
+        if loc and e > now:
+            lines.append(f'<code>         </code> <i>📍 {esc(loc.split(",")[0])}</i>')
+    return lines
+
+def fmt_day(d0, evs, label, icon='📅'):
+    day = [e for e in evs if e[0] < d0 + dt.timedelta(days=1) and e[1] > d0]
+    lines = event_lines(day) or ['<i>Nothing planned ✨</i>']
+    return card(icon, label, d0.strftime('%a %d %b'), lines)
+
+def ev_blocks(day, now=None):
+    now = now or dt.datetime.now().astimezone(); out = []; marked = False
+    for s, e, allday, title, loc in day:
+        if allday:
+            out.append({'t': 'event', 'state': 'allday', 'title': title}); continue
+        st = 'past' if e <= now else 'normal'
+        if st == 'normal' and not marked:
+            st = 'next'; marked = True
+        right = ''
+        if st == 'next' and s > now and s.date() == now.date():
+            mins = int((s - now).total_seconds() // 60)
+            right = f'in {mins} min' if mins < 90 else f'in {mins // 60}h {mins % 60}m'
+        elif st == 'next' and s <= now:
+            right = 'now'
+        out.append({'t': 'event', 'state': st, 'time': f'{s:%H:%M}', 'end': f'{e:%H:%M}', 'title': title,
+                    'meta': loc.split(',')[0] if loc else '', 'right': right})
+    return out
+
+def day_pic(d0, evs, label, icon='today', extra=(), foot=''):
+    day = [e for e in evs if e[0] < d0 + dt.timedelta(days=1) and e[1] > d0]
+    blocks = ev_blocks(day) or [{'t': 'text', 'text': 'Nothing planned ✨', 'dim': True}]
+    n = len([e for e in day if not e[2]])
+    cap = f'{label} · {d0:%a %d %b} · ' + (f'{n} event' + ('s' if n != 1 else '') if day else 'free')
+    return Pic({'icon': icon, 'title': label, 'sub': d0.strftime('%d %B' if label == d0.strftime('%A') else '%A, %d %B'), 'blocks': blocks + list(extra), 'foot': foot}, esc(cap))
+
+def task_blocks(ts, today, limit=12):
+    out = []
+    for d, t in ts[:limit]:
+        if d is None: out.append({'t': 'task', 'title': t})
+        elif d < today: out.append({'t': 'task', 'title': t, 'badge': 'overdue', 'level': 'red'})
+        elif d == today: out.append({'t': 'task', 'title': t, 'badge': 'today', 'level': 'yellow'})
+        else: out.append({'t': 'task', 'title': t, 'badge': d.strftime('%a %d')})
+    return out
+
+WICON = {0: 'sunny', 1: 'partly', 2: 'partly', 3: 'cloudy', 45: 'fog', 48: 'fog', 51: 'rainy', 53: 'rainy', 55: 'rainy',
+         61: 'rainy', 63: 'pouring', 65: 'pouring', 80: 'rainy', 81: 'pouring', 82: 'pouring', 95: 'storm', 96: 'storm', 99: 'storm'}
+def weather_pic():
+    w = weather(); d = w['daily']; cur = w['current']
+    label = WMO.get(cur['weather_code'], '🌡 –').split(' ', 1)[1]
+    blocks = [{'t': 'hero', 'big': f"{cur['temperature_2m']:.0f}°", 'small': label, 'icon': WICON.get(cur['weather_code'], 'partly')}]
+    for i, name in enumerate(('Today', 'Tomorrow')):
+        lb = WMO.get(d['weather_code'][i], '🌡 –').split(' ', 1)[1]
+        blocks.append({'t': 'row', 'label': f'{name} · {lb}', 'value': f"{d['temperature_2m_min'][i]:.0f}° – {d['temperature_2m_max'][i]:.0f}°"})
+        p = d['precipitation_probability_max'][i]
+        blocks.append({'t': 'bar', 'label': 'Chance of rain', 'value': f'{p}%', 'frac': p / 100, 'color': cards.BLUE, 'nosep': True})
+    return Pic({'icon': 'partly', 'title': 'Weather', 'sub': CITY + ' · ' + time.strftime('%H:%M'), 'blocks': blocks,
+                'accent': cards.BLUE}, esc(f"Weather · {cur['temperature_2m']:.0f}° {label}"))
+
+def day0(offset=0):
+    return (now_ref().replace(hour=0, minute=0, second=0, microsecond=0)
+            + dt.timedelta(days=offset))
+
+def task_lines(ts, today):
+    out = []
+    for d, t in ts[:12]:
+        if d is None:
+            out.append(f'⚪ {esc(t)}')
+        elif d < today:
+            out.append(f'🔴 {esc(t)}  <i>overdue</i>')
+        elif d == today:
+            out.append(f'🟡 {esc(t)}  <i>today</i>')
+        else:
+            out.append(f'⚪ {esc(t)}  <i>{d:%a %d}</i>')
+    return out
+
+def tasks_text(only_due=False):
+    today = dt.date.today(); ts = tasks()
+    if only_due:
+        ts = [t for t in ts if t[0] and t[0] <= today]
+        return '\n'.join(task_lines(ts, today))
+    if not ts:
+        return Pic({'icon': 'check', 'title': 'Tasks', 'sub': 'All done', 'blocks': [{'t': 'text', 'text': 'Nothing left 🎉', 'dim': True}]}, 'Tasks · all done')
+    late = sum(1 for d, _ in ts if d and d < today)
+    return Pic({'icon': 'check', 'title': 'Tasks', 'sub': f'{len(ts)} open' + (f' · {late} overdue' if late else ''),
+                'blocks': task_blocks(ts, today), 'foot': 'send “done <name>” to tick one off'}, esc(f'Tasks · {len(ts)} open'))
+
+# ---------------- attendance / expenses / notes / lists / weather ----------------
+CATS = {'food': 'food swiggy zomato lunch dinner breakfast snacks snack canteen chai coffee tea maggi instamart zepto blinkit bigbasket dominos mcdonalds kfc starbucks restaurant cafe bakery burrito pizza biryani juice hotel dhaba eatery foods kitchen',
+        'travel': 'travel auto uber ola rapido metro bus cab petrol fuel train',
+        'shopping': 'shopping amazon flipkart myntra clothes',
+        'fun': 'fun movie movies party game games netflix spotify',
+        'bills': 'bills recharge phone wifi rent electricity',
+        'study': 'study books book stationery print printout xerox'}
+def category(word):
+    w = word.lower()
+    return next((c for c, words in CATS.items() if w in words.split()), w)
+
+def merchant_category(name, kind):
+    """Guess a category for a bank merchant name; remembers your corrections."""
+    key = name.upper()
+    if key in data.setdefault('merchant_cats', {}):
+        return data['merchant_cats'][key]
+    for word in re.findall(r'[a-z]+', name.lower()):
+        c = category(word)
+        if c in CATS:
+            return c
+    return 'people' if kind == 'P2A' else 'other'
+
+PICK = ['food', 'travel', 'shopping', 'fun', 'bills', 'study', 'people', 'other']
+def cat_buttons(eid):
+    rows = [PICK[i:i + 4] for i in range(0, len(PICK), 4)]
+    return {'inline_keyboard': [[{'text': c, 'callback_data': f'cat|{eid}|{c}'} for c in r] for r in rows]
+            + [[{'text': '✕ not an expense', 'callback_data': f'cat|{eid}|-'}]]}
+
+def expenses_text(month_offset=0):
+    today = dt.date.today()
+    y, m = today.year, today.month - month_offset
+    while m < 1: y, m = y - 1, m + 12
+    allrows = [e for e in data['expenses'] if e['date'][:7] == f'{y}-{m:02d}']
+    rows = [e for e in allrows if e.get('dir', 'out') == 'out' and e['cat'] != '-']
+    got = sum(e['amt'] for e in allrows if e.get('dir') == 'in')
+    if not rows:
+        return f'No expenses logged for {dt.date(y, m, 1):%B}.'
+    by = {}
+    for e in rows: by[e['cat']] = by.get(e['cat'], 0) + e['amt']
+    total = sum(by.values()); big = max(by.values())
+    blocks = [{'t': 'hero', 'big': f'₹{total:,.0f}', 'small': 'spent in ' + dt.date(y, m, 1).strftime('%B')}]
+    for c, v in sorted(by.items(), key=lambda x: -x[1]):
+        blocks.append({'t': 'bar', 'label': c.title(), 'value': f'₹{v:,.0f}', 'frac': v / big})
+    top = {}
+    for e in rows:
+        if e.get('merchant'): top[e['merchant']] = top.get(e['merchant'], 0) + e['amt']
+    if top:
+        blocks.append({'t': 'gap'})
+        blocks.append({'t': 'head', 'text': 'MOST PAID TO'})
+        for k, v in sorted(top.items(), key=lambda x: -x[1])[:5]:
+            blocks.append({'t': 'row', 'label': k.title(), 'value': f'₹{v:,.0f}', 'nosep': False})
+    foot = []
+    if month_offset == 0: foot.append(f'≈ ₹{total / today.day:,.0f} a day')
+    if got: foot.append(f'received ₹{got:,.0f}')
+    return Pic({'icon': 'cash', 'title': dt.date(y, m, 1).strftime('%B'), 'sub': f'{len(rows)} payments', 'blocks': blocks,
+                'foot': '  ·  '.join(foot)}, esc(f'{dt.date(y, m, 1):%B} · ₹{total:,.0f} spent'))
+    bars = [f'<code>{c[:8]:<8} {"▇" * max(1, round(8 * v / big)):<8} ₹{v:>6,.0f}</code>'
+            for c, v in sorted(by.items(), key=lambda x: -x[1])]
+    msg = card('💸', f'{dt.date(y, m, 1):%B}', f'₹{total:,.0f} spent', bars)
+    top = {}
+    for e in rows:
+        if e.get('merchant'): top[e['merchant']] = top.get(e['merchant'], 0) + e['amt']
+    if top:
+        msg += '\n\n' + card('🏪', 'Most paid to', '', [f'{esc(k.title()[:22])}  <b>₹{v:,.0f}</b>'
+                                                         for k, v in sorted(top.items(), key=lambda x: -x[1])[:5]])
+    foot = []
+    if month_offset == 0:
+        foot.append(f'≈ ₹{total / today.day:,.0f} a day')
+    if got:
+        foot.append(f'received ₹{got:,.0f}')
+    return msg + ('\n<i>' + '  ·  '.join(foot) + '</i>' if foot else '')
+
+WMO = {0: '☀️ clear', 1: '🌤 mostly clear', 2: '⛅ partly cloudy', 3: '☁️ cloudy', 45: '🌫 fog', 48: '🌫 fog',
+       51: '🌦 drizzle', 53: '🌦 drizzle', 55: '🌦 drizzle', 61: '🌧 rain', 63: '🌧 rain', 65: '🌧 heavy rain',
+       80: '🌦 showers', 81: '🌧 showers', 82: '⛈ heavy showers', 95: '⛈ thunderstorm', 96: '⛈ thunderstorm', 99: '⛈ thunderstorm'}
+def weather():
+    url = ('https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&current=temperature_2m,weather_code'
+           '&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code'
+           '&timezone=Asia%%2FKolkata&forecast_days=2' % (LAT, LON))
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return json.load(r)
+
+def weather_text():
+    w = weather(); d = w['daily']; cur = w['current']
+    now = WMO.get(cur['weather_code'], '🌡 ')
+    icon, label = now.split(' ', 1)
+    body = [f"<b>{cur['temperature_2m']:.0f}°C</b>  {label}"]
+    for i, name in enumerate(('Today', 'Tomorrow')):
+        ic, lb = WMO.get(d['weather_code'][i], '🌡 –').split(' ', 1)
+        body.append(f"<code>{name:<8}</code> {ic} {d['temperature_2m_min'][i]:.0f}–{d['temperature_2m_max'][i]:.0f}°  "
+                    f"💧{d['precipitation_probability_max'][i]}%")
+    return card(icon, 'Weather', CITY, body)
+
+def umbrella_line():
+    try:
+        p = weather()['daily']['precipitation_probability_max'][0]
+        return f'☔ {p}% chance of rain, carry an umbrella' if p >= 50 else ''
+    except Exception:
+        return ''
+
+def parse_reminder(text):
+    """'in 20 min to call mom' / '6pm take clothes out' / 'tomorrow 9am pay fees' -> (when, what)"""
+    t = re.sub(r'^\s*(me\s+)?', '', text, flags=re.I)
+    m = re.search(r'\bin (\d+(?:\.\d+)?) ?(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b', t, re.I)
+    if m:
+        n = float(m.group(1)); u = m.group(2)[0].lower()
+        when = now_ref() + dt.timedelta(seconds=n if u == 's' else n * 60 if u == 'm' else n * 3600)
+        what = (t[:m.start()] + ' ' + t[m.end():]).strip()
+    else:
+        p = parse_when(t)
+        if not p:
+            return None
+        what, when, _, allday = p
+        if allday:
+            when = when.replace(hour=9)
+    what = re.sub(r'^(to|that|about)\s+', '', what.strip(), flags=re.I) or 'Reminder'
+    return when, what
+
+HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
+        '📅 <code>add gym friday 6-8pm</code> · <code>move gym to 7pm</code>\n'
+        '✏️ <code>rename gym to leg day</code> · <code>cancel gym</code>\n'
+        '⏰ <code>remind in 20 min call mom</code>\n'
+        '✅ <code>task assignment friday</code> · <code>done assignment</code>\n'
+        '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
+        '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
+        '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
+        '📎 <code>send me dbms notes</code> <i>(finds the file on the laptop)</i>\n'
+        '🎙 hold the mic and just say it: <i>“remind me at 6 to call mom”</i>\n'
+        '↩️ <code>undo</code> · 📥 send a photo/file to save it on the laptop</blockquote>\n'
+        '<i>More: </i><code>tomorrow</code> <code>friday</code> <code>day 25 dec</code> <code>expenses last month</code> '
+        '<code>delnote 2</code> <code>help</code>')
+
+# persistent button grid under the message box
+BUTTONS = [['📅 Today', '🗓 Week', '⏭ Next', '💻 Laptop'],
+           ['✅ Tasks', '💸 Expenses', '⏰ Reminders'],
+           ['📝 Notes', '🛒 Lists', '🌤 Weather']]
+KEYBOARD = {'keyboard': [[{'text': b} for b in row] for row in BUTTONS], 'resize_keyboard': True, 'is_persistent': True,
+            'input_field_placeholder': 'Tap a button or type…'}
+BUTTON_CMD = {b: b.split(' ', 1)[1].lower() for row in BUTTONS for b in row}
+
+TOK = r'(\d{1,2})(?:[:.](\d{2}))? ?(am|pm)?'
+def _hm(h, mi, ap, guess=True):
+    h = int(h); mi = int(mi or 0)
+    if ap:
+        if ap.lower() == 'pm' and h < 12: h += 12
+        if ap.lower() == 'am' and h == 12: h = 0
+    elif guess and h < 8:
+        h += 12                                     # "4" on its own means 4 pm
+    return (h, mi) if h < 24 and mi < 60 else None
+
+def take_range(s):
+    """Pull '12:30-4', 'from 12:30 to 4pm', 'till 4 from 12:30', 'till 4' out of s -> (rest, start, end)."""
+    pats = [(r'\b(?:from )?' + TOK + r' ?(?:-|–|to|till|until|til) ?' + TOK + r'\b', 'se'),
+            (r'\b(?:till|until|til|upto|up to) ' + TOK + r' (?:from|starting) ' + TOK + r'\b', 'es'),
+            (r'\b(?:till|until|til|upto|up to|ending at|ends at|end at) ' + TOK + r'\b', 'e')]
+    for pat, kind in pats:
+        m = re.search(pat, s, re.I)
+        if not m: continue
+        g = m.groups()
+        if kind == 'e':
+            a, b = None, _hm(*g[0:3])
+        else:
+            x, y = _hm(*g[0:3]), _hm(*g[3:6])
+            a, b = (x, y) if kind == 'se' else (y, x)
+            if kind == 'se' and not (g[2] or g[5] or ':' in m.group(0) or '.' in m.group(0) or re.match(r'\s*from ', m.group(0), re.I)):
+                continue                            # "room 2-4" with no time hints: leave it alone
+            if a and b and b <= a and not (g[5] if kind == 'se' else g[2]):
+                b = (b[0] + 12, b[1]) if b[0] + 12 < 24 else b
+        if (kind != 'e' and not a) or not b:
+            continue
+        return s[:m.start()] + ' ' + s[m.end():], a, b
+    return s, None, None
+
+# ---------------- editing existing events ----------------
+def event_objs(start, end):
+    reg = EDataServer.SourceRegistry.new_sync(None); out = []
+    for src in reg.list_enabled(EDataServer.SOURCE_EXTENSION_CALENDAR):
+        try:
+            c = ECal.Client.connect_sync(src, ECal.ClientSourceType.EVENTS, 2, None)
+        except GLib.Error:
+            continue
+        if c.is_readonly(): continue
+        found = []
+        try:
+            c.generate_instances_sync(int(start.timestamp()), int(end.timestamp()), None,
+                                      lambda comp, s, e, *_: found.append((comp, s, e)) or True)
+        except Exception:
+            continue
+        for comp, s, e in found:
+            ic = comp.get_icalcomponent() if hasattr(comp, 'get_icalcomponent') else comp
+            s, allday = to_local(s); e, _ = to_local(e)
+            out.append({'c': c, 'src': src.get_uid(), 'uid': ic.get_uid(), 's': s, 'e': e, 'allday': allday,
+                        'title': (ic.get_summary() or 'Untitled').strip()})
+    return out
+
+STOP = {'the', 'my', 'event', 'events', 'it', 'that', 'this', 'one', 'a', 'an', 'for', 'of', 'calendar', 'meeting'}
+def find_event(query):
+    now = dt.datetime.now().astimezone()
+    evs = [e for e in event_objs(now - dt.timedelta(days=1), now + dt.timedelta(days=90)) if e['e'] > now - dt.timedelta(hours=12)]
+    words = [w for w in re.findall(r"[\w']+", query.lower()) if w not in STOP]
+    if not words:
+        last = state.get('last_event')
+        hit = [e for e in evs if e['uid'] == last]
+        return hit[0] if hit else None
+    best, score = None, 0
+    for e in evs:
+        t = e['title'].lower(); sc = sum(w in t for w in words) / len(words)
+        if sc > score or (sc == score and best and e['s'] < best['s']):
+            best, score = e, sc
+    return best if score >= 0.5 else None
+
+def _get_ic(ev):
+    r = ev['c'].get_object_sync(ev['uid'], None, None); return r[1] if isinstance(r, tuple) else r
+
+def _client_for(src_uid):
+    reg = EDataServer.SourceRegistry.new_sync(None)
+    return ECal.Client.connect_sync(reg.ref_source(src_uid), ECal.ClientSourceType.EVENTS, 5, None)
+
+def when_str(s, e, allday):
+    return s.strftime('%a %d %b') + ('' if allday else s.strftime(', %H:%M–') + e.strftime('%H:%M'))
+
+def edit_event(query, spec=None, new_title=None):
+    ev = find_event(query)
+    if not ev:
+        return f"Couldn't find an event matching <b>{esc(query)}</b>. Send <code>week</code> to see the names."
+    ic = _get_ic(ev)
+    if ic.get_first_property(ICalGLib.PropertyKind.RRULE_PROPERTY):
+        return 'That one repeats, so change it in Google Calendar itself.'
+    old = ic.as_ical_string(); s, e, allday = ev['s'], ev['e'], ev['allday']
+    if new_title:
+        ic.set_summary(new_title)
+    if spec:
+        p = parse_when(spec, want_parts=True)
+        if not (p['day'] or p['start'] or p['end'] or p['dur']):
+            return 'What should it change to? e.g. <code>change lunch to 12:30-4pm</code> or <code>move gym to friday</code>'
+        if p['day']:
+            shift = dt.timedelta(days=(p['day'] - s.date()).days); s += shift; e += shift
+        if p['start'] or p['end']:
+            if allday:
+                st = p['start'] or (max(p['end'][0] - 1, 0), p['end'][1])
+                s = dt.datetime.combine(s.date(), dt.time(*st)).astimezone(); e = s + dt.timedelta(hours=1); allday = False
+            dur = e - s
+            if p['start']:
+                s = dt.datetime.combine(s.date(), dt.time(*p['start'])).astimezone(); e = s + (p['dur'] or dur)
+            if p['end']:
+                e = dt.datetime.combine(s.date(), dt.time(*p['end'])).astimezone()
+            if e <= s:
+                return f"That would end before it starts ({s:%H:%M} → {e:%H:%M})."
+        elif p['dur'] and not allday:
+            e = s + p['dur']
+        dprop = ic.get_first_property(ICalGLib.PropertyKind.DURATION_PROPERTY)
+        if dprop: ic.remove_property(dprop)
+        ic.set_dtstart(ical_time(s, allday)); ic.set_dtend(ical_time(e, allday))
+    ev['c'].modify_object_sync(ic, ECal.ObjModType.ALL, ECal.OperationFlags.NONE, None)
+    push_undo({'t': 'edit', 'src': ev['src'], 'ical': old}); state['last_event'] = ev['uid']; save()
+    return card('✏️', 'Updated', '', [f'<b>{esc(new_title or ev["title"])}</b>', f'🕒 {when_str(s, e, allday)}'], 'send “undo” to change it back')
+
+def cancel_event(query):
+    ev = find_event(query)
+    if not ev:
+        return f"Couldn't find an event matching <b>{esc(query)}</b>."
+    ic = _get_ic(ev)
+    if ic.get_first_property(ICalGLib.PropertyKind.RRULE_PROPERTY):
+        return 'That one repeats, so remove it in Google Calendar itself.'
+    old = ic.as_ical_string()
+    ev['c'].remove_object_sync(ev['uid'], None, ECal.ObjModType.ALL, ECal.OperationFlags.NONE, None)
+    push_undo({'t': 'deleted', 'src': ev['src'], 'ical': old})
+    return card('🗑', 'Cancelled', '', [f'<s>{esc(ev["title"])}</s>', f'🕒 {when_str(ev["s"], ev["e"], ev["allday"])}'], 'send “undo” to bring it back')
+
+# ---------------- laptop: find & send files ----------------
+HOME = os.path.expanduser('~')
+SKIP_DIRS = {'node_modules', 'venv', '.venv', '__pycache__', 'site-packages', 'VirtualBox VMs', 'isos', 'snap', 'build', 'dist', 'target'}
+DOC_EXT = {'.pdf': 3, '.docx': 3, '.doc': 3, '.pptx': 3, '.ppt': 3, '.xlsx': 3, '.csv': 2, '.txt': 2, '.md': 2, '.odt': 3,
+           '.jpg': 2, '.jpeg': 2, '.png': 2, '.heic': 2, '.zip': 1, '.ipynb': 2, '.py': 1, '.c': 1, '.cpp': 1, '.java': 1,
+           '.sql': 1, '.mp3': 1, '.mp4': 1}
+_index = {'t': 0, 'files': []}
+def file_index():
+    if time.time() - _index['t'] > 600:
+        files = []
+        for root, dirs, names in os.walk(HOME):
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d not in SKIP_DIRS]
+            for n in names:
+                if not n.startswith('.'):
+                    files.append(os.path.join(root, n))
+        _index.update(t=time.time(), files=files)
+    return _index['files']
+
+SECRET_RE = re.compile(r'api.?keys?|passw|secret|token|credential|\.env\b|\.pem$|\.key$|id_rsa|wallet', re.I)
+FILE_STOP = {'in', 'inside', 'within', 'under', 'folder', 'folders', 'directory', 'dir', 'called', 'named', 'name', 'and', 'with', 'is', 'it', 'which', 'one', 'can', 'you', 'u', 'pdf', 'notes', 'note', 'my', 'the', 'a', 'an', 'me', 'file', 'files', 'send', 'please', 'pls', 'from', 'laptop', 'of', 'for', 'that', 'this'}
+def find_files(query, limit=5):
+    exact = set(re.findall(r'[\w\-()]+\.[a-z0-9]{1,5}\b', query.lower()))   # "commands.txt" typed in full
+    words = [w for w in re.findall(r'[a-z0-9]+', query.lower()) if w not in FILE_STOP or w == 'pdf']
+    exts = {w for w in words if '.' + w in DOC_EXT}; words = [w for w in words if w not in exts]
+    if not words: return []
+    need = max(1, -(-len(words) * 2 // 3))             # at least 2/3 of the words must appear in the path
+    scored = []
+    for f in file_index():
+        name = os.path.basename(f).lower(); rel = os.path.relpath(f, HOME).lower()
+        if exact and name not in exact:
+            continue
+        if SECRET_RE.search(rel):
+            continue                                   # never send keys/passwords
+        hits_name = sum(w in name for w in words); hits_path = sum(w in rel for w in words)
+        if hits_path < need:
+            continue
+        if exts and os.path.splitext(name)[1][1:] not in exts:
+            continue
+        try:
+            st = os.stat(f)
+        except OSError:
+            continue
+        age_days = (time.time() - st.st_mtime) / 86400
+        score = hits_name * 10 + hits_path * 4 + DOC_EXT.get(os.path.splitext(name)[1], 0) * 2 - min(age_days / 60, 5)
+        scored.append((score, f, st.st_size))
+    scored.sort(reverse=True)
+    return scored[:limit]
+
+def human(n):
+    for u in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024: return f'{n:.0f} {u}' if u == 'B' else f'{n:.1f} {u}'
+        n /= 1024
+    return f'{n:.1f} TB'
+
+def send_document(path, caption=''):
+    boundary = '----tgbot' + os.urandom(8).hex()
+    parts = []
+    for k, v in (('chat_id', str(owner())), ('caption', caption), ('parse_mode', 'HTML')):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    fname = os.path.basename(path).replace('"', '')
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{fname}"\r\n'
+                 f'Content-Type: application/octet-stream\r\n\r\n'.encode() + open(path, 'rb').read() + b'\r\n')
+    parts.append(f'--{boundary}--\r\n'.encode())
+    req = urllib.request.Request(API + 'sendDocument', b''.join(parts), {'Content-Type': f'multipart/form-data; boundary={boundary}'})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        return json.load(r)
+
+def deliver(path):
+    real = os.path.realpath(path)
+    if not real.startswith(HOME + os.sep) or '/.' in real[len(HOME):] or SECRET_RE.search(real):
+        return 'That file is off-limits.'
+    size = os.path.getsize(real)
+    if size > 50 * 1024 * 1024:
+        return f'<b>{esc(os.path.basename(real))}</b> is {human(size)}, and Telegram bots can only send up to 50 MB.'
+    api('sendChatAction', chat_id=owner(), action='upload_document')
+    send_document(real, f'📎 <code>~/{esc(os.path.relpath(real, HOME))}</code>')
+    return ''
+
+def file_cmd(query):
+    found = find_files(query)
+    if not found:
+        return card('🔎', 'No match', esc(query), ['<i>Try fewer or different words, e.g. part of the file name.</i>'])
+    if len(found) == 1 or found[0][0] - found[1][0] >= 8:
+        return deliver(found[0][1])
+    state['file_pick'] = [f for _, f, _ in found]; save()
+    rows = [[{'text': f'{os.path.basename(f)[:40]} · {human(sz)}', 'callback_data': f'file|{i}'}] for i, (_, f, sz) in enumerate(found)]
+    body = [f'{i + 1}. <code>~/{esc(os.path.relpath(f, HOME))}</code>' for i, (_, f, _) in enumerate(found)]
+    api('sendMessage', chat_id=owner(), text=card('🔎', 'Which one?', esc(query), body), parse_mode='HTML',
+        reply_markup={'inline_keyboard': rows})
+    return ''
+
+# ---------------- laptop: status & control ----------------
+def sh(*a, timeout=5):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception:
+        return ''
+
+def rd(p):
+    try: return open(p).read().strip()
+    except OSError: return ''
+
+def now_playing():
+    names = re.findall(r"org\.mpris\.MediaPlayer2\.[^']+", sh('gdbus', 'call', '--session', '--dest', 'org.freedesktop.DBus',
+                       '--object-path', '/org/freedesktop/DBus', '--method', 'org.freedesktop.DBus.ListNames'))
+    for n in sorted(names, key=lambda n: not n.endswith('spotify')):
+        get = lambda prop: sh('gdbus', 'call', '--session', '--dest', n, '--object-path', '/org/mpris/MediaPlayer2', '--method',
+                              'org.freedesktop.DBus.Properties.Get', 'org.mpris.MediaPlayer2.Player', prop)
+        st = get('PlaybackStatus')
+        if 'Playing' in st or 'Paused' in st:
+            md = get('Metadata')
+            title = re.search(r"'xesam:title': <'((?:[^'\\]|\\.)*)'>", md); artist = re.search(r"'xesam:artist': <\['((?:[^'\\]|\\.)*)'", md)
+            if title:
+                return ('▶️' if 'Playing' in st else '⏸'), title.group(1), artist.group(1) if artist else ''
+    return None
+
+def _top_apps(n=4):
+    """CPU over ~0.6 s and RAM, summed per app name."""
+    def snap():
+        out = {}
+        for pid in os.listdir('/proc'):
+            if not pid.isdigit(): continue
+            try:
+                st = open(f'/proc/{pid}/stat').read(); comm = st[st.index('(') + 1:st.rindex(')')]
+                f = st[st.rindex(')') + 2:].split()
+                out[pid] = (comm, int(f[11]) + int(f[12]), int(f[21]) * 4096)
+            except Exception:
+                pass
+        return out
+    a = snap(); t0 = time.time(); time.sleep(0.6); b = snap(); dt_ = time.time() - t0
+    hz = os.sysconf('SC_CLK_TCK'); apps = {}
+    for pid, (comm, ticks, rss) in b.items():
+        name = {'gnome-shell': 'GNOME', 'Xwayland': 'GNOME', 'python3': 'Python scripts', 'ollama': 'AI (Ollama)'}.get(comm, comm)
+        name = re.sub(r'^(brave|chrome|firefox|spotify|code|kitty)\b.*', lambda m: m.group(1), name, flags=re.I).title() if name == comm else name
+        cpu = (ticks - a[pid][1]) / hz / dt_ * 100 / (os.cpu_count() or 1) if pid in a else 0   # % of the whole CPU
+        c, r = apps.get(name, (0, 0)); apps[name] = (c + cpu, r + rss)
+    return sorted(apps.items(), key=lambda x: -(x[1][0] * 50e6 + x[1][1]))[:n]
+
+def laptop_status():
+    bat = '/sys/class/power_supply/BAT0/'
+    pct, st = rd(bat + 'capacity'), rd(bat + 'status')
+    ac = rd('/sys/class/power_supply/AC0/online') == '1'
+    try:
+        health = int(rd(bat + 'energy_full')) / int(rd(bat + 'energy_full_design')) * 100
+        now_e, pw = int(rd(bat + 'energy_now')), int(rd(bat + 'power_now'))
+    except ValueError:
+        health, now_e, pw = 0, 0, 0
+    if st == 'Discharging' and pw > 0:
+        h = now_e / pw; bat_lab = f'{int(h)}h {int(h % 1 * 60)}m left'
+    elif st == 'Charging':
+        bat_lab = 'charging'
+    else:
+        bat_lab = 'plugged in, held at 80%' if ac else 'on battery'
+    temp = '–'
+    for hw in os.listdir('/sys/class/hwmon'):
+        if rd(f'/sys/class/hwmon/{hw}/name') == 'k10temp':
+            temp = f"{int(rd(f'/sys/class/hwmon/{hw}/temp1_input') or 0) / 1000:.0f}°C"
+    load = os.getloadavg()[0]; cores = os.cpu_count() or 1
+    mem = dict(l.split(':') for l in open('/proc/meminfo').read().splitlines() if ':' in l)
+    tot = int(mem['MemTotal'].split()[0]); avail = int(mem['MemAvailable'].split()[0])
+    dsk = os.statvfs(HOME); free_gb = dsk.f_bavail * dsk.f_frsize / 1e9; tot_gb = dsk.f_blocks * dsk.f_frsize / 1e9
+    wifi = sh('nmcli', '-t', '-f', 'ACTIVE,SSID,SIGNAL', 'dev', 'wifi'); wm = re.search(r'^yes:(.*):(\d+)$', wifi, re.M)
+    up = int(float(rd('/proc/uptime').split()[0])); upt = f'{up // 86400}d {up % 86400 // 3600}h' if up >= 86400 else f'{up // 3600}h {up % 3600 // 60}m'
+    locked = 'true' in sh('gdbus', 'call', '--session', '--dest', 'org.gnome.ScreenSaver', '--object-path', '/org/gnome/ScreenSaver',
+                          '--method', 'org.gnome.ScreenSaver.GetActive')
+    tiles = [('charging' if st == 'Charging' else 'battery', f'{pct}%', bat_lab),
+             ('therm', temp, 'CPU temp'),
+             ('memory', f'{min(load / cores * 100, 100):.0f}%', f'CPU · {cores} threads'),
+             ('chip', f'{(tot - avail) / 1048576:.1f} GB', f'of {tot / 1048576:.0f} GB RAM'),
+             ('disk', f'{free_gb:.0f} GB', f'free of {tot_gb:.0f} GB'),
+             ('wifi', f'{wm.group(2)}%' if wm else 'Off', (wm.group(1) or 'Wi-Fi')[:16] if wm else 'Wi-Fi')]
+    blocks = [{'t': 'tiles', 'items': tiles}, {'t': 'head', 'text': 'USING THE MOST'}]
+    for name, (cpu, rss) in _top_apps():
+        blocks.append({'t': 'row', 'label': name, 'value': f'{rss / 1e9:.1f} GB RAM' + (f' · {cpu:.0f}% CPU' if cpu >= 1 else '')})
+    dev = []
+    disp = sh('gdbus', 'call', '--session', '-d', 'org.gnome.Mutter.DisplayConfig', '-o', '/org/gnome/Mutter/DisplayConfig',
+              '-m', 'org.gnome.Mutter.DisplayConfig.GetCurrentState')
+    for mon in re.split(r"\(\('", disp)[1:]:
+        nm = re.search(r"'display-name': <'([^']*)'>", mon)
+        if nm and "'is-builtin': <true>" not in mon:
+            dev.append((nm.group(1).replace('Inc. ', '').strip(), 'connected'))
+    if EARBUDS_MAC:
+        info = sh('bluetoothctl', 'info', EARBUDS_MAC)
+        if 'Connected: yes' in info:
+            nm = re.search(r'Name: (.+)', info); label = nm.group(1).strip() if nm else 'Earbuds'
+            try:
+                e = json.load(open(EARBUDS_JSON))
+                dev.append((label, f"L {e['left']}% · R {e['right']}% · case {e['case']}%"))
+            except Exception:
+                dev.append((label, 'connected'))
+    phone = [l.split()[0] for l in sh('adb', 'devices').splitlines()[1:] if l.endswith('device')]
+    if phone:
+        lvl = re.search(r'level: (\d+)', sh('adb', '-s', phone[0], 'shell', 'dumpsys', 'battery', timeout=4))
+        dev.append(('Phone', f'{lvl.group(1)}%' if lvl else 'connected'))
+    if dev:
+        blocks += [{'t': 'gap'}, {'t': 'head', 'text': 'CONNECTED'}] + [{'t': 'row', 'label': a, 'value': b} for a, b in dev]
+    ai = 'AI loaded' if '"models":[{' in sh('curl', '-s', '--max-time', '2', 'http://127.0.0.1:11434/api/ps').replace(' ', '') else 'AI asleep'
+    foot = f'Battery health {health:.0f}% · up {upt} · {"🔒 locked" if locked else "unlocked"} · {ai}'
+    return Pic({'icon': 'laptop', 'title': 'Laptop', 'sub': os.uname().nodename + ' · ' + time.strftime('%H:%M'), 'blocks': blocks, 'foot': foot},
+               esc(f'Laptop · {pct}% · {temp}'))
+
+def handle(text):
+    t = BUTTON_CMD.get(text.strip(), text.strip()); low = t.lower().lstrip('/')
+    if low in ('start', 'help', 'hi', 'hello', 'hey', 'menu'):
+        return HELP
+    if low == 'today':
+        return day_pic(day0(), events(day0(), day0(1)), 'Today')
+    if low in ('tomorrow', 'tmrw'):
+        return day_pic(day0(1), events(day0(1), day0(2)), 'Tomorrow', 'calendar')
+    if low == 'week':
+        evs = events(day0(), day0(7)); blocks = []; busy = 0
+        for i in range(7):
+            d0 = day0(i); day = [e for e in evs if e[0] < d0 + dt.timedelta(days=1) and e[1] > d0]
+            head = ('Today' if i == 0 else 'Tomorrow' if i == 1 else d0.strftime('%A')) + d0.strftime(' · %d %b')
+            blocks.append({'t': 'head', 'text': head.upper(), 'note': '' if day else 'free', 'hl': i == 0})
+            for b in ev_blocks(day):
+                b['nosep'] = True; blocks.append(b)
+            busy += bool(day)
+        return Pic({'icon': 'week', 'title': 'This week', 'sub': f'{day0(0):%d %b} – {day0(6):%d %b}', 'blocks': blocks},
+                   esc(f'This week · {len([e for e in evs if not e[2]])} events'))
+    if low == 'next':
+        now = dt.datetime.now().astimezone()
+        up = [e for e in events(now - dt.timedelta(hours=1), now + dt.timedelta(days=14)) if not e[2] and e[1] > now]
+        if not up:
+            return Pic({'icon': 'next', 'title': 'Next up', 'blocks': [{'t': 'text', 'text': 'Nothing in the next 2 weeks ✨', 'dim': True}]}, 'Next up · nothing')
+        s, e, _, title, loc = up[0]
+        mins = int((s - now).total_seconds() // 60)
+        days = (s.date() - now.date()).days
+        rel = 'now' if mins <= 0 else f'in {mins} min' if mins < 90 else f'in {mins // 60} h {mins % 60} min' if days == 0 else 'tomorrow' if days == 1 else f'in {days} days'
+        return Pic({'icon': 'next', 'title': 'Next up', 'sub': rel[0].upper() + rel[1:],
+                    'blocks': [{'t': 'event', 'state': 'next', 'time': f'{s:%H:%M}', 'end': f'{e:%H:%M}', 'title': title,
+                                'meta': loc.split(',')[0] if loc else '', 'right': s.strftime('%a %d %b')}]},
+                   esc(f'Next: {title} · {s:%a %H:%M} ({rel})'))
+    if low in ('laptop', 'pc', 'status', 'laptop status'):
+        return laptop_status()
+    m = re.match(r'^/?(?:send(?: me)?|get(?: me)?|find|file|fetch)\s+(.+)$', t, re.I)
+    if m and not re.match(r'^(money|₹|rs)\b', m.group(1), re.I):
+        return file_cmd(m.group(1))
+    if low == 'tasks':
+        return tasks_text()
+    if low == 'undo':
+        st = state.get('undo', [])
+        if not st:
+            return 'Nothing to undo.'
+        u = st.pop(); save(); k = u['t']
+        if k == 'event':
+            delete_event(u['uid']); return 'Removed the event.'
+        if k == 'edit':
+            _client_for(u['src']).modify_object_sync(ICalGLib.Component.new_from_string(u['ical']), ECal.ObjModType.ALL, ECal.OperationFlags.NONE, None)
+            return 'Changed it back.'
+        if k == 'deleted':
+            _client_for(u['src']).create_object_sync(ICalGLib.Component.new_from_string(u['ical']), ECal.OperationFlags.NONE, None)
+            return 'Put the event back.'
+        if k == 'task':
+            task_client().remove_object_sync(u['uid'], None, ECal.ObjModType.ALL, ECal.OperationFlags.NONE, None)
+            return 'Removed the task.'
+        if k == 'done':
+            c, ics = open_task_comps()
+            c2 = task_client(); r = c2.get_object_sync(u['uid'], None, None); ic = r[1] if isinstance(r, tuple) else r
+            set_task_status(ic, c2, False); return 'Marked it as not done.'
+        if k in ('exp', 'note', 'remind'):
+            key = {'exp': 'expenses', 'note': 'notes', 'remind': 'reminders'}[k]
+            if data[key]: data[key].pop(); save_data()
+            return 'Removed it.'
+        if k == 'got':
+            for name, it in u['items']:
+                data['lists'].setdefault(name, []).append(it)
+            save_data(); return 'Put it back on the list.'
+        if k == 'list':
+            lst = data['lists'].get(u['name'], [])
+            for it in u['items']:
+                if it in lst: lst.remove(it)
+            save_data(); return 'Removed those items.'
+        return 'Undone.'
+    m = re.match(r'^/?(?:rename|retitle) (.*?) (?:to|as) (.+)$', t, re.I)
+    if m:
+        return edit_event(m.group(1), new_title=m.group(2).strip())
+    m = re.match(r'^/?(?:change|move|edit|reschedule|shift|push|time) (.*?) ((?:to|till|until|from|on|at) .+|\d.*)$', t, re.I)
+    if m:
+        spec = re.sub(r'^to\s+', '', m.group(2), flags=re.I)
+        return edit_event(m.group(1), spec)
+    m = re.match(r'^/?(?:cancel|delete|remove) (?:the )?(?:event )?(.+)$', t, re.I)
+    if m and not re.match(r'^(note|item)\b', m.group(1), re.I):
+        return cancel_event(m.group(1))
+    if low.startswith('add ') or low.startswith('/add'):
+        p = parse_when(re.sub(r'^/?add\s*', '', t, flags=re.I))
+        if not p:
+            return 'When is it? e.g. <code>add DBMS lab friday 5pm</code>'
+        title, s, e, allday = p
+        uid = add_event(title, s, e, allday); push_undo({'t': 'event', 'uid': uid}); state['last_event'] = uid; save()
+        when = s.strftime('%a %d %b') + ('' if allday else s.strftime(', %H:%M–') + e.strftime('%H:%M'))
+        return card('📅', 'Added', '', [f'<b>{esc(title)}</b>', f'🕒 {when}'], 'send “undo” to remove')
+    # ---- a specific day ----
+    if low.startswith('day ') or low.startswith('on ') or low in [d for d in DAYS] or low in [d[:3] for d in DAYS]:
+        p = parse_when(re.sub(r'^(day|on)\s+', '', low))
+        if p:
+            d0 = dt.datetime.combine(p[1].date(), dt.time()).astimezone()
+            return day_pic(d0, events(d0, d0 + dt.timedelta(days=1)), d0.strftime('%A'), 'calendar')
+    # ---- reminders ----
+    m = re.match(r'^/?remind\b\s*(.*)$', t, re.I)
+    if m:
+        r = parse_reminder(m.group(1))
+        if not r:
+            return 'When? e.g. <code>remind me in 20 min to call mom</code>'
+        when, what = r
+        data['reminders'].append({'ts': when.timestamp(), 'text': what}); save_data(); push_undo({'t': 'remind'})
+        return card('⏰', 'Reminder set', '', [f'<b>{esc(what)}</b>', f'🕒 {when:%a %d %b · %H:%M}'])
+    if low == 'reminders':
+        rs = sorted(data['reminders'], key=lambda r: r['ts'])
+        if not rs:
+            return card('⏰', 'Reminders', '', ['<i>None set</i>'])
+        return card('⏰', 'Reminders', f'{len(rs)} upcoming', [
+            f"<code>{dt.datetime.fromtimestamp(r['ts']):%a %H:%M}</code>  {esc(r['text'])}" for r in rs])
+    # ---- tasks ----
+    m = re.match(r'^/?task\s+(.+)$', t, re.I)
+    if m:
+        p = parse_when(m.group(1)); title, due = (p[0], p[1].date()) if p else (m.group(1).strip(), None)
+        push_undo({'t': 'task', 'uid': add_task(title, due)})
+        return card('✅', 'Task added', '', [f'<b>{esc(title)}</b>'] + ([f'📆 due {due:%a %d %b}'] if due else []))
+    m = re.match(r'^/?done\s+(.+)$', t, re.I)
+    if m:
+        q = m.group(1).lower().strip(); c, ics = open_task_comps()
+        hits = [ic for ic in ics if q in (ic.get_summary() or '').lower()]
+        if not hits:
+            return f'No open task matching “{esc(q)}”.'
+        if len(hits) > 1:
+            return 'Which one?\n' + '\n'.join(f'○ {esc(ic.get_summary())}' for ic in hits[:8])
+        set_task_status(hits[0], c, True); push_undo({'t': 'done', 'uid': hits[0].get_uid()})
+        return f'✅ <s>{esc(hits[0].get_summary())}</s>  done!'
+    # ---- expenses ----
+    m = re.match(r'^(?:spent|paid)\s+(?:rs\.?|₹)?\s*(\d+(?:\.\d+)?)\s*(?:on|for)?\s*(.*)$', low)
+    if m:
+        amt = float(m.group(1)); words = m.group(2).split(); cat = category(words[0]) if words else 'other'
+        data['expenses'].append({'date': str(now_ref().date()), 'amt': amt, 'cat': cat, 'note': m.group(2), 'dir': 'out', 'src': 'cash'})
+        save_data(); push_undo({'t': 'exp'})
+        month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-' and e['date'][:7] == str(dt.date.today())[:7])
+        return card('💸', f'₹{amt:,.0f}', esc(cat), [], f'₹{month:,.0f} spent this month')
+    if re.match(r'^(received|incoming|credits?|payments?|transactions?|paid|debits?)\b', low) and not re.match(r'^paid \d', low):
+        return payments_pic(low)
+    if low in ('expenses', 'spending', 'money'):
+        return expenses_text()
+    if low in ('expenses last month', 'last month'):
+        return expenses_text(1)
+    # ---- notes ----
+    m = re.match(r'^/?note\s+(.+)$', t, re.I | re.S)
+    if m:
+        data['notes'].append({'date': str(dt.date.today()), 'text': m.group(1).strip()}); save_data(); push_undo({'t': 'note'})
+        return f'Noted ({len(data["notes"])}).'
+    if low == 'notes':
+        if not data['notes']:
+            return card('📝', 'Notes', '', ['<i>None yet. Send</i> <code>note …</code>'])
+        return card('📝', 'Notes', f'{len(data["notes"])}', [f'<code>{i}</code>  {esc(n["text"])}' for i, n in enumerate(data['notes'], 1)],
+                    'delnote 2 removes note 2')
+    m = re.match(r'^delnote\s+(\d+)$', low)
+    if m:
+        i = int(m.group(1)) - 1
+        if 0 <= i < len(data['notes']):
+            n = data['notes'].pop(i); save_data(); return f'Deleted: {esc(n["text"])}'
+        return 'No note with that number.'
+    # ---- lists ----
+    if low == 'lists':
+        if not data['lists']:
+            return card('🛒', 'Lists', '', ['<i>None yet. Send</i> <code>list groceries milk, eggs</code>'])
+        return card('🛒', 'Lists', '', [f'<b>{esc(k)}</b>  <i>{len(v)} item{"s" * (len(v) != 1)}</i>' for k, v in data['lists'].items()],
+                    'list groceries shows one')
+    m = re.match(r'^list\s+(\S+)\s*(.*)$', t, re.I)
+    if m:
+        name, rest = m.group(1).lower(), m.group(2).strip()
+        lst = data['lists'].setdefault(name, [])
+        if rest:
+            items = [x.strip() for x in (rest.split(',') if ',' in rest else rest.split()) if x.strip()]
+            lst.extend(items); save_data(); push_undo({'t': 'list', 'name': name, 'items': items})
+        if not lst:
+            data['lists'].pop(name, None); save_data(); return f'“{esc(name)}” is empty.'
+        return card('🛒', name, f'{len(lst)} item{"s" * (len(lst) != 1)}', [f'▫️ {esc(x)}' for x in lst], 'got milk ticks one off')
+    m = re.match(r'^(got|bought|remove)\s+(.+)$', low)
+    if m:
+        q = m.group(2).strip(); gone = []
+        for name, lst in list(data['lists'].items()):
+            for it in [x for x in lst if q in x.lower()]:
+                lst.remove(it); gone.append((name, it))
+            if not lst:
+                del data['lists'][name]
+        save_data()
+        if gone:
+            push_undo({'t': 'got', 'items': gone})
+        return ('✓ ' + ', '.join(f'{esc(it)} ({esc(n)})' for n, it in gone)) if gone else f'“{esc(q)}” isn\'t on any list.'
+    m = re.match(r'^clear\s+(\S+)$', low)
+    if m and m.group(1) in data['lists']:
+        del data['lists'][m.group(1)]; save_data(); return f'Cleared {esc(m.group(1))}.'
+    if low in ('weather', 'rain', 'temperature', 'temp'):
+        return weather_pic()
+    return None
+
+# ---------------- background: reminders + morning summary ----------------
+def background():
+    while True:
+        try:
+            if owner():
+                now = dt.datetime.now().astimezone()
+                for s, e, allday, title, loc in events(now, now + dt.timedelta(minutes=REMIND_MIN + 1)):
+                    key = f'{s.isoformat()}|{title}'
+                    if not allday and s > now and key not in state.setdefault('reminded', []):
+                        state['reminded'] = state['reminded'][-200:] + [key]; save()
+                        send(card('⏰', 'In 10 minutes', '', [f'<b>{esc(title)}</b>', f'🕒 {s:%H:%M}'] + ([f'📍 {esc(loc.split(",")[0])}'] if loc else [])))
+                if (now.hour, now.minute) >= MORNING and state.get('morning') != str(now.date()):
+                    state['morning'] = str(now.date()); save()
+                    td = dt.date.today(); due = [t for t in tasks() if t[0] and t[0] <= td]
+                    extra = ([{'t': 'gap'}, {'t': 'head', 'text': 'DUE TODAY'}] + task_blocks(due, td)) if due else []
+                    send(day_pic(day0(), events(day0(), day0(1)), 'Good morning', 'sun', extra, umbrella_line()))
+                if (now.hour, now.minute) >= EVENING and state.get('evening') != str(now.date()):
+                    state['evening'] = str(now.date()); save()
+                    tmr = dt.date.today() + dt.timedelta(days=1)
+                    due = [t for d, t in tasks() if d == tmr]
+                    extra = ([{'t': 'gap'}, {'t': 'head', 'text': 'DUE TOMORROW'}] + [{'t': 'task', 'title': t} for t in due]) if due else []
+                    send(day_pic(day0(1), events(day0(1), day0(2)), 'Tomorrow', 'night', extra))
+        except Exception as e:
+            log('background error', e)
+        time.sleep(30)
+
+def reminder_loop():
+    while True:
+        try:
+            now = time.time(); due = [r for r in data['reminders'] if r['ts'] <= now]
+            if due and owner():
+                for r in due:
+                    send(card('🔔', 'Reminder', '', [f'<b>{esc(r["text"])}</b>']))
+                with lock:
+                    data['reminders'] = [r for r in data['reminders'] if r['ts'] > now]
+                save_data()
+        except Exception as e:
+            log('reminder error', e)
+        time.sleep(5)
+
+def save_file(msg):
+    if msg.get('photo'):
+        f = msg['photo'][-1]; name = time.strftime('photo-%Y%m%d-%H%M%S.jpg')
+    else:
+        f = msg.get('document') or msg.get('video'); name = f.get('file_name') or time.strftime('file-%Y%m%d-%H%M%S')
+    if f.get('file_size', 0) > 20 * 1024 * 1024:
+        return 'Telegram only lets bots download files up to 20 MB.'
+    path = api('getFile', file_id=f['file_id'])['result']['file_path']
+    os.makedirs(DOWNLOADS, exist_ok=True)
+    name = os.path.basename(name).lstrip('.') or 'file'
+    dest = os.path.join(DOWNLOADS, name); base, ext = os.path.splitext(dest); i = 1
+    while os.path.exists(dest):
+        dest = f'{base}-{i}{ext}'; i += 1
+    with urllib.request.urlopen(f'https://api.telegram.org/file/bot{TOKEN}/{path}', timeout=60) as r, open(dest, 'wb') as out:
+        out.write(r.read())
+    return card('📥', 'Saved to laptop', '', [f'<code>~/Downloads/Telegram/{esc(os.path.basename(dest))}</code>'])
+
+STT_PY = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stt-venv/bin/python')
+STT_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stt.py')
+def transcribe(f):
+    """Voice note -> text, with a local Whisper model (nothing leaves the laptop)."""
+    if f.get('duration', 0) > 180:
+        raise ValueError('voice notes up to 3 minutes')
+    if f.get('file_size', 0) > 20 * 1024 * 1024:
+        raise ValueError('too big')
+    api('sendChatAction', chat_id=owner(), action='typing')
+    path = api('getFile', file_id=f['file_id'])['result']['file_path']
+    tmp = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'bot-voice' + os.path.splitext(path)[1])
+    with urllib.request.urlopen(f'https://api.telegram.org/file/bot{TOKEN}/{path}', timeout=60) as r, open(tmp, 'wb') as out:
+        out.write(r.read())
+    try:
+        r = subprocess.run([STT_PY, '-I', STT_SCRIPT, tmp], capture_output=True, text=True, timeout=180,
+                           env={**os.environ, 'HF_HUB_OFFLINE': '1'})
+        out = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
+        if not out:
+            raise RuntimeError((r.stderr or 'no output').strip().splitlines()[-1][:120])
+        log('voice', out.get('lang'), out.get('text'))
+        return out.get('text', '')
+    finally:
+        try: os.remove(tmp)
+        except OSError: pass
+
+# ---------------- Axis Bank alert emails -> expenses (via the laptop's Google account) ----------------
+import imaplib, email as emaillib, subprocess
+def goa_google():
+    """Path of the Google account signed in under Settings → Online Accounts."""
+    if GOA_ACCOUNT: return GOA_ACCOUNT
+    out = subprocess.run(['gdbus', 'call', '--session', '--dest', 'org.gnome.OnlineAccounts', '--object-path', '/org/gnome/OnlineAccounts',
+                          '--method', 'org.freedesktop.DBus.ObjectManager.GetManagedObjects'], capture_output=True, text=True).stdout
+    for path in dict.fromkeys(re.findall(r"'(/org/gnome/OnlineAccounts/Accounts/[^']+)'", out)):
+        pt = subprocess.run(['gdbus', 'call', '--session', '--dest', 'org.gnome.OnlineAccounts', '--object-path', path, '--method',
+                             'org.freedesktop.DBus.Properties.Get', 'org.gnome.OnlineAccounts.Account', 'ProviderType'],
+                            capture_output=True, text=True).stdout
+        if 'google' in pt:
+            return path
+    raise RuntimeError('no Google account in GNOME Online Accounts')
+
+def gmail():
+    GOA = goa_google()
+    out = subprocess.run(['gdbus', 'call', '--session', '--dest', 'org.gnome.OnlineAccounts', '--object-path', GOA,
+                          '--method', 'org.gnome.OnlineAccounts.OAuth2Based.GetAccessToken'], capture_output=True, text=True).stdout
+    tok = re.search(r"\('([^']+)'", out).group(1)
+    props = subprocess.run(['gdbus', 'call', '--session', '--dest', 'org.gnome.OnlineAccounts', '--object-path', GOA,
+                            '--method', 'org.freedesktop.DBus.Properties.GetAll', 'org.gnome.OnlineAccounts.Account'],
+                           capture_output=True, text=True).stdout
+    user = re.search(r"'Identity': <'([^']+)'>", props).group(1)
+    M = imaplib.IMAP4_SSL('imap.gmail.com', timeout=30)
+    M.authenticate('XOAUTH2', lambda _: f'user={user}\x01auth=Bearer {tok}\x01\x01'.encode())
+    M.select('"[Gmail]/All Mail"', readonly=True)
+    return M
+
+import hashlib
+def tx_id(tx):
+    return hashlib.sha1(f"{tx.get('info')}|{tx.get('date')}|{tx.get('time')}|{tx.get('amt')}".encode()).hexdigest()[:10]
+
+def fix_old_payments():
+    """One-time repair: unique ids and the real sender name for incoming UPI."""
+    changed = False
+    for e in data.get('expenses', []):
+        if e.get('src') == 'axis':
+            parts = (e.get('info') or '').split('/')
+            if len(parts) >= 4 and parts[3].strip() and e.get('merchant') != parts[3].strip():
+                e['merchant'] = parts[3].strip(); changed = True
+            if e.get('id') in (None, 'axis.bank.in') or len(e.get('id', '')) != 10:
+                e['id'] = tx_id(e); changed = True
+    if changed: save_data()
+
+def payments_pic(arg):
+    """received/paid lists: 'received today', 'payments this week', 'paid alex'."""
+    a = arg.lower().strip(); direction = None
+    m = re.match(r'^(received|incoming|got paid|credits?|money in|in)\b\s*(.*)$', a)
+    if m: direction, a = 'in', m.group(2)
+    m = re.match(r'^(paid|payments?|sent|spent|debits?|money out|out|transactions?)\b\s*(.*)$', a)
+    if m and direction is None: direction, a = ('out' if m.group(1) not in ('payments', 'payment', 'transactions', 'transaction') else None), m.group(2)
+    a = re.sub(r'^(to|from|by|on|for)\s+', '', a).strip()
+    today = dt.date.today(); start, end, label = None, today, 'Recent'
+    for word, s0, lab in (('today', today, 'Today'), ('yesterday', today - dt.timedelta(days=1), 'Yesterday'),
+                          ('this week', today - dt.timedelta(days=today.weekday()), 'This week'),
+                          ('week', today - dt.timedelta(days=6), 'Last 7 days'),
+                          ('this month', today.replace(day=1), today.strftime('%B')), ('month', today.replace(day=1), today.strftime('%B'))):
+        if re.search(r'\b' + word + r'\b', a):
+            start, label = s0, lab; a = re.sub(r'\b' + word + r'\b', '', a).strip()
+            if word == 'yesterday': end = s0
+            break
+    who = re.sub(r'^(me|someone|anyone)\b\s*', '', a).strip()
+    rows = []
+    for e in data['expenses']:
+        d = dt.date.fromisoformat(e['date'])
+        if start and not (start <= d <= end): continue
+        if direction and e.get('dir', 'out') != direction: continue
+        if who and who not in (e.get('merchant') or '').lower(): continue
+        if e.get('cat') == '-': continue
+        rows.append(e)
+    if not start and not who:
+        rows = rows[-12:]
+    rows.sort(key=lambda e: (e['date'], e.get('time', '')), reverse=True)
+    title = {'in': 'Received', 'out': 'Paid'}.get(direction, 'Payments')
+    sub = label + (f' · {who.title()}' if who else '')
+    if not rows:
+        return Pic({'icon': 'cash', 'title': title, 'sub': sub, 'blocks': [{'t': 'text', 'text': 'Nothing found.', 'dim': True}]},
+                   esc(f'{title} · {sub} · nothing'))
+    tin = sum(e['amt'] for e in rows if e.get('dir') == 'in'); tout = sum(e['amt'] for e in rows if e.get('dir', 'out') == 'out')
+    big = f'₹{tin:,.0f}' if direction == 'in' else f'₹{tout:,.0f}' if direction == 'out' else f'+₹{tin:,.0f}'
+    small = ('received' if direction == 'in' else 'paid' if direction == 'out' else f'in · −₹{tout:,.0f} out') + f' · {len(rows)} payment' + ('s' if len(rows) != 1 else '')
+    blocks = [{'t': 'hero', 'big': big, 'small': small}]
+    for e in rows[:15]:
+        d = dt.date.fromisoformat(e['date'])
+        when = ('Today' if d == today else 'Yesterday' if d == today - dt.timedelta(days=1) else d.strftime('%a %d %b')) + (f" · {e['time']}" if e.get('time') else '')
+        inn = e.get('dir') == 'in'
+        blocks.append({'t': 'event', 'state': 'normal', 'time': ('+' if inn else '−') + f"₹{e['amt']:,.0f}", 'title': (e.get('merchant') or '?').title(),
+                       'meta': '', 'right': when, 'tcolor': cards.GREEN if inn else cards.TEXT})
+    caption = f'{title} · {sub} · ' + (f'₹{tin:,.0f} in' if direction != 'out' else '') + (' · ' if direction is None else '') + (f'₹{tout:,.0f} out' if direction != 'in' else '')
+    return Pic({'icon': 'cash', 'title': title, 'sub': sub, 'blocks': blocks}, esc(caption))
+
+def parse_axis(msg):
+    part = next((p for p in msg.walk() if p.get_content_type() in ('text/plain', 'text/html')), msg)
+    t = part.get_payload(decode=True).decode(errors='ignore')
+    t = re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', t)))
+    m = re.search(r'Amount (Debited|Credited): INR ([\d,]+(?:\.\d+)?)', t)
+    if not m:
+        return None
+    when = re.search(r'Date & Time: (\d\d-\d\d-\d\d), (\d\d:\d\d)', t)
+    info = re.search(r'Transaction Info: (.+?)(?: If this| Feel free| Always| Regards| Call us|$)', t)
+    info = info.group(1).strip() if info else ''
+    parts = info.split('/')
+    kind = parts[1] if len(parts) > 2 else ''
+    name = parts[3].strip() if len(parts) >= 4 and parts[3].strip() else (info or 'Unknown')
+    d = dt.datetime.strptime(when.group(1) + ' ' + when.group(2), '%d-%m-%y %H:%M') if when else dt.datetime.now()
+    return {'dir': 'out' if m.group(1) == 'Debited' else 'in', 'amt': float(m.group(2).replace(',', '')),
+            'date': str(d.date()), 'time': d.strftime('%H:%M'), 'merchant': name, 'kind': kind, 'info': info}
+
+def check_axis(announce=True):
+    seen = set(state.get('axis_seen', []))
+    first = not state.get('axis_seen')
+    since = (dt.date.today().replace(day=1) if first else dt.date.today() - dt.timedelta(days=3)).strftime('%d-%b-%Y')
+    M = gmail()
+    try:
+        _, d = M.search(None, f'(SINCE {since} FROM "alerts@axis.bank.in")')
+        for i in d[0].split():
+            _, hdr = M.fetch(i, '(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])')
+            mid = (re.search(rb'<([^>]+)>', hdr[0][1]) or [None, b''])[1].decode() if hdr and hdr[0] else ''
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            msg = emaillib.message_from_bytes(M.fetch(i, '(BODY.PEEK[])')[1][0][1])
+            tx = parse_axis(msg)
+            if not tx:
+                continue
+            tx['id'] = tx_id(tx); tx['src'] = 'axis'
+            tx['cat'] = merchant_category(tx['merchant'], tx['kind']) if tx['dir'] == 'out' else 'in'
+            tx['note'] = tx['merchant']
+            data['expenses'].append(tx); save_data()
+            if announce and not first and tx['dir'] == 'out':
+                month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-'
+                            and e['date'][:7] == tx['date'][:7])
+                api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']),
+                    text=card('💸', f"₹{tx['amt']:,.0f}", esc(tx['merchant'].title()), [f"🏷 <b>{tx['cat']}</b>   ·   {tx['time']}"],
+                              f"₹{month:,.0f} this month · tap to recategorise"))
+    finally:
+        state['axis_seen'] = list(seen)[-500:]; save()
+        try: M.logout()
+        except Exception: pass
+    return first
+
+def on_callback(cb):
+    kind, eid, cat = (cb.get('data') or '').split('|') + ['', '']
+    if kind == 'file':
+        api('answerCallbackQuery', callback_query_id=cb['id'], text='Sending…')
+        picks = state.get('file_pick', [])
+        r = deliver(picks[int(eid)]) if eid.isdigit() and int(eid) < len(picks) else 'That list expired, search again.'
+        if r: send(r)
+        return
+    if kind != 'cat':
+        return
+    e = next((x for x in data['expenses'] if x.get('id') == eid), None)
+    if e:
+        e['cat'] = cat
+        if cat != '-' and e.get('merchant'):
+            data.setdefault('merchant_cats', {})[e['merchant'].upper()] = cat   # remember for next time
+        save_data()
+        label = 'not counted' if cat == '-' else cat
+        api('editMessageText', chat_id=cb['message']['chat']['id'], message_id=cb['message']['message_id'],
+            parse_mode='HTML', text=card('💸', f"₹{e['amt']:,.0f}", esc(e['merchant'].title()), [f"🏷 <b>{label}</b> ✓"]))
+    api('answerCallbackQuery', callback_query_id=cb['id'])
+
+def axis_loop():
+    while True:
+        try:
+            if owner():
+                if check_axis():
+                    n = sum(1 for e in data['expenses'] if e.get('src') == 'axis' and e.get('dir') == 'out')
+                    send(f'Connected to your Axis Bank alerts 💳 Imported {n} payments from this month. '
+                         'New ones will show up here automatically. Send <code>expenses</code> to see the summary.')
+        except Exception as e:
+            log('axis error', e)
+        time.sleep(300)
+
+# ---------------- free local AI (Ollama) for normal sentences ----------------
+AI_PROMPT = '''You turn a user's message into ONE command for a personal assistant bot, or answer briefly.
+Today is {today}. Commands (exact syntax):
+today | tomorrow | week | next | day <date> | tasks | weather | reminders | expenses | expenses last month | notes | lists | undo
+add <title> <day> <time> [for <N>m|<N>h]      (NEW calendar event; time range ok: 12:30-4pm; no time = all day)
+change <event words> to <new day/time/range>   (edit an EXISTING event; "it" = the last one touched)
+rename <event words> to <new title>
+cancel <event words>
+received [today|yesterday|this week|this month] [name]   (money that came IN)
+payments [today|yesterday|this week] [name]   (all UPI payments in and out; "paid <name>" = what I paid someone)
+laptop     (laptop battery / charging / temperature / RAM)
+send me <file name words>     (find a file on the laptop and send it)
+remind <when> <what>    e.g. remind in 20 min to call mom / remind 6pm take clothes out
+task <title> [<day>]    done <part of task name>
+spent <amount> <category>
+note <text> | list <name> <item, item> | list <name> | got <item>
+Reply with JSON only: {{"command": "..."}} when a command fits; {{"calc": "<python arithmetic>"}} for any maths;
+otherwise {{"reply": "short friendly answer"}}. Never do arithmetic in your head. Use the commands' exact words.
+Examples:
+"am I free friday evening?" -> {{"command": "day friday"}}
+"what's on today" -> {{"command": "today"}}
+"remind me to drink water in half an hour" -> {{"command": "remind in 30 min drink water"}}
+"paid 120 for auto" -> {{"command": "spent 120 travel"}}
+"put lunch with alex on saturday 1pm" -> {{"command": "add lunch with alex saturday 1pm"}}
+"need to buy milk and bread" -> {{"command": "list groceries milk, bread"}}
+"how much did I spend this month" -> {{"command": "expenses"}}
+"will it rain tomorrow" -> {{"command": "weather"}}
+"whats my next class" -> {{"command": "next"}}
+"finished the DBMS assignment" -> {{"command": "done DBMS assignment"}}
+"move gym to 7pm" -> {{"command": "change gym to 7pm"}}
+"time it till 4 from 12:30" -> {{"command": "change it to 12:30-4pm"}}
+"change the lunch timing from 12:30-1:30 to 12:30-4" -> {{"command": "change lunch to 12:30-4pm"}}
+"push the dentist to next monday" -> {{"command": "change dentist to next monday"}}
+"rename the event to lunch and escape room" -> {{"command": "rename it to lunch and escape room"}}
+"call off the movie" -> {{"command": "cancel movie"}}
+"is my laptop charging" -> {{"command": "laptop"}}
+"did someone pay me today" -> {{"command": "received today"}}
+"did sam send me money" -> {{"command": "received sam"}}
+"what did I pay yesterday" -> {{"command": "paid yesterday"}}
+"how much did I pay swiggy this month" -> {{"command": "paid swiggy this month"}}
+"can you send me the dbms unit 3 pdf" -> {{"command": "send me dbms unit 3 pdf"}}
+Only use add for a NEW event. If the message is about an event that already exists, use change/rename/cancel.
+Upcoming events: {upcoming}
+"what is 15% of 2400" -> {{"calc": "0.15*2400"}}
+"split 1260 between 4 people" -> {{"calc": "1260/4"}}'''
+
+import ast, operator as _op
+_OPS = {ast.Add: _op.add, ast.Sub: _op.sub, ast.Mult: _op.mul, ast.Div: _op.truediv, ast.Pow: _op.pow,
+        ast.Mod: _op.mod, ast.FloorDiv: _op.floordiv, ast.USub: _op.neg, ast.UAdd: _op.pos}
+def calc(expr):
+    """Safe arithmetic only (no names, no calls)."""
+    def ev(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)): return n.value
+        if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
+            if isinstance(n.op, ast.Pow) and abs(ev(n.right)) > 100: raise ValueError('too big')
+            return _OPS[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _OPS: return _OPS[type(n.op)](ev(n.operand))
+        raise ValueError('not arithmetic')
+    v = ev(ast.parse(expr.replace('×', '*').replace('^', '**'), mode='eval').body)
+    return f'{v:,.2f}'.rstrip('0').rstrip('.')
+
+ACTION_RE = r'^/?(add|remind|task|spent|paid|change|move)\b'
+
+def upcoming_titles():
+    try:
+        now = dt.datetime.now().astimezone()
+        evs = [e for e in events(now - dt.timedelta(hours=6), now + dt.timedelta(days=7)) if not re.search(r'birthday', e[3], re.I)]
+        return '; '.join(f'{e[3]} ({e[0]:%a %H:%M})' for e in evs[:12]) or 'none'
+    except Exception:
+        return 'unknown'
+
+def ask_ai(text, sent=None):
+    try:
+        api('sendChatAction', chat_id=owner(), action='typing')
+        body = json.dumps({'model': MODEL, 'stream': False, 'format': 'json', 'keep_alive': '10m',
+                           'options': {'temperature': 0},
+                           'messages': [{'role': 'system', 'content': AI_PROMPT.format(today=(sent or dt.datetime.now()).strftime('%A %d %B %Y, %H:%M'), upcoming=upcoming_titles())},
+                                        {'role': 'user', 'content': text}]}).encode()
+        req = urllib.request.Request(OLLAMA + '/api/chat', body, {'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=90) as r:
+            out = json.loads(json.load(r)['message']['content'])
+    except Exception as e:
+        log('ai unavailable', e)
+        return "Didn't get that. Send <code>help</code> to see what I can do."
+    if out.get('command'):
+        cmd = out['command'].strip()
+        # small-model slips: "task X done" means tick it off; don't invent "last month"
+        cmd = re.sub(r'^task (.+?) (done|completed|finished|complete)$', r'done \1', cmd, flags=re.I)
+        if 'last month' in cmd.lower() and 'last month' not in text.lower():
+            cmd = re.sub(r'\s*last month', '', cmd, flags=re.I)
+        out['command'] = cmd
+        log('ai ->', cmd)
+        global SENT_AT
+        if sent and re.match(ACTION_RE, out['command'].strip(), re.I):
+            SENT_AT = sent            # the AI's "tomorrow" means tomorrow from when you wrote it
+        try:
+            res = handle(out['command'])
+            if res is None:                        # e.g. "weather tomorrow" -> "weather"
+                res = handle(out['command'].split()[0])
+        finally:
+            SENT_AT = None
+        return res if res is not None else "Didn't get that. Send <code>help</code> to see what I can do."
+    if out.get('calc'):
+        try:
+            return f'🧮 <code>{esc(out["calc"])}</code> = <b>{calc(out["calc"])}</b>'
+        except Exception:
+            pass
+    return '🤖 ' + esc(str(out.get('reply') or "Didn't get that. Send help to see what I can do."))
+
+def main():
+    try:
+        fix_old_payments()
+    except Exception as e:
+        log('fix payments', e)
+    api('setMyCommands', commands=[{'command': c, 'description': d} for c, d in [
+        ('today', 'today'), ('expenses', 'spending this month'), ('help', 'what you can type')]])
+    threading.Thread(target=background, daemon=True).start()
+    threading.Thread(target=reminder_loop, daemon=True).start()
+    threading.Thread(target=axis_loop, daemon=True).start()
+    offset = state.get('offset', 0)
+    log('running')
+    while True:
+        try:
+            r = api('getUpdates', offset=offset, timeout=50, allowed_updates=['message', 'callback_query'])
+        except Exception as e:
+            log('poll error', e); time.sleep(10); continue
+        for u in r.get('result', []):
+            offset = u['update_id'] + 1; state['offset'] = offset; save()
+            if u.get('callback_query'):
+                cb = u['callback_query']
+                if cb.get('from', {}).get('id') == owner():
+                    try:
+                        on_callback(cb)
+                    except Exception as e:
+                        log('callback error', e)
+                continue
+            msg = u.get('message') or {}
+            chat, text = msg.get('chat', {}).get('id'), msg.get('text')
+            if not chat:
+                continue
+            vm = msg.get('voice') or msg.get('video_note') or msg.get('audio')
+            if not text and vm and chat == owner():
+                try:
+                    text = transcribe(vm)
+                except Exception as e:
+                    log('voice error', e); send(f"Couldn't understand that voice note ({esc(str(e))[:80]})."); continue
+                if not text:
+                    send("🎙 Didn't catch anything in that voice note."); continue
+                api('sendMessage', chat_id=chat, text=f'🎙 <i>“{esc(text)}”</i>', parse_mode='HTML', reply_markup=json.dumps(KEYBOARD))
+                text = text.strip().rstrip('.!?').strip()
+            if not text:
+                if chat == owner() and (msg.get('photo') or msg.get('document') or msg.get('video')):
+                    try:
+                        send(save_file(msg))
+                    except Exception as e:
+                        send(f'Couldn\'t save that: {esc(str(e))}')
+                continue
+            if owner() is None and msg.get('chat', {}).get('type') == 'private':
+                open(OWNER_F, 'w').write(str(chat)); os.chmod(OWNER_F, 0o600)
+                log('owner set')
+            if chat != owner():
+                api('sendMessage', chat_id=chat, text='This is a private bot.'); continue
+            global SENT_AT
+            sent = dt.datetime.fromtimestamp(msg.get('date', time.time())).astimezone()
+            late = (dt.datetime.now().astimezone() - sent).total_seconds() > 120
+            # questions about "today"/"next" should use the real time; adds/reminders use when you sent it
+            SENT_AT = sent if late and re.match(ACTION_RE, text.strip(), re.I) else None
+            try:
+                reply = handle(text)
+                if reply is None:
+                    reply = ask_ai(text, sent if late else None)
+            except Exception as e:
+                log('handle error', e); reply = f'Something went wrong: {esc(str(e))}'
+            finally:
+                SENT_AT = None
+            if late and isinstance(reply, Pic):
+                reply.caption = f'<i>↪ your {sent:%H:%M} message: “{esc(text[:60])}”</i>\n' + reply.caption
+            elif late and reply:
+                reply = f'<i>↪ your {sent:%H:%M} message: “{esc(text[:60])}”</i>\n' + reply
+            if reply:
+                send(reply)
+
+if __name__ == '__main__':
+    main()

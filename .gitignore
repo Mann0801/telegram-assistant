@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.bak*
+stt-venv/
+whisper-cache/
+whisper-small/
+token
+owner
+state.json
+data.json
+config.json
