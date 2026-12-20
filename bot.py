@@ -46,7 +46,7 @@ def api(method, **params):
 class Pic:
     """A reply drawn as a picture card. caption = short text for notifications/search."""
     def __init__(self, spec, caption=''):
-        self.spec, self.caption = spec, caption
+        self.spec, self.caption, self.markup = spec, caption, None
 
 def send_photo(png, caption='', markup=None):
     boundary = '----tgbot' + os.urandom(8).hex(); parts = []
@@ -64,7 +64,7 @@ def send_photo(png, caption='', markup=None):
 def send(text):
     if isinstance(text, Pic):
         try:
-            return send_photo(cards.render(text.spec), text.caption, KEYBOARD)
+            return send_photo(cards.render(text.spec), text.caption, text.markup or KEYBOARD)
         except Exception as e:
             log('card render/send failed', e); text = text.caption or 'Something went wrong drawing that card.'
     try:
@@ -378,76 +378,206 @@ def tasks_text(only_due=False):
                 'blocks': task_blocks(ts, today), 'foot': 'send “done <name>” to tick one off'}, esc(f'Tasks · {len(ts)} open'))
 
 # ---------------- attendance / expenses / notes / lists / weather ----------------
-CATS = {'food': 'food swiggy zomato lunch dinner breakfast snacks snack canteen chai coffee tea maggi instamart zepto blinkit bigbasket dominos mcdonalds kfc starbucks restaurant cafe bakery burrito pizza biryani juice hotel dhaba eatery foods kitchen',
-        'travel': 'travel auto uber ola rapido metro bus cab petrol fuel train',
-        'shopping': 'shopping amazon flipkart myntra clothes',
-        'fun': 'fun movie movies party game games netflix spotify',
-        'bills': 'bills recharge phone wifi rent electricity',
-        'study': 'study books book stationery print printout xerox'}
+CATS = {'food': 'food swiggy zomato lunch dinner breakfast snacks snack canteen chai coffee tea maggi dominos mcdonalds kfc starbucks restaurant cafe bakery burrito pizza biryani juice hotel dhaba eatery foods kitchen munch munchmart eatclub burger subway chaayos momos shawarma rolls dosa idli thali bistro diner bar pub tiffin mess wrap wraps swish condiments chips',
+        'groceries': 'groceries grocery instamart zepto blinkit bigbasket dmart general store stores mart supermarket kirana provision provisions honey dairy milk fruits vegetables zeptonow',
+        'sports': 'sports sport turf playo techmash climbing gym fitness fit badminton football cricket swimming',
+        'travel': 'travel auto uber ola rapido metro bus cab petrol fuel train bmrcl irctc redbus namma bmtc parking fastag',
+        'shopping': 'shopping amazon flipkart myntra clothes ajio meesho nykaa decathlon croma reliance lulu mall',
+        'fun': 'fun movie movies district bookmyshow pvr inox party game games netflix spotify steam',
+        'bills': 'bills recharge phone wifi rent electricity airtel jio bescom vi broadband',
+        'study': 'study books book stationery print printout xerox college fees'}
 def category(word):
     w = word.lower()
     return next((c for c, words in CATS.items() if w in words.split()), w)
+
+def guess_category(text):
+    """First known category word in a free-text note ('spent 80 auto to college' -> travel)."""
+    for w in re.findall(r'[a-z]+', (text or '').lower()):
+        if category(w) in CATS: return category(w)
+    return 'other'
 
 def merchant_category(name, kind):
     """Guess a category for a bank merchant name; remembers your corrections."""
     key = name.upper()
     if key in data.setdefault('merchant_cats', {}):
         return data['merchant_cats'][key]
-    for word in re.findall(r'[a-z]+', name.lower()):
+    words = re.findall(r'[a-z]+', name.lower())
+    for c in ('groceries',):                      # 'swiggy instamart' is groceries, not food
+        if any(category(w) == c for w in words): return c
+    for word in words:
         c = category(word)
         if c in CATS:
             return c
     return 'people' if kind == 'P2A' else 'other'
 
-PICK = ['food', 'travel', 'shopping', 'fun', 'bills', 'study', 'people', 'other']
+def recategorize():
+    """Re-guess bank payments you never corrected by hand (after the word lists improve)."""
+    n = 0
+    for e in data['expenses']:
+        if e.get('src') == 'axis' and e.get('dir', 'out') == 'out' and e.get('cat') != '-' and not e.get('manual'):
+            c = merchant_category(e.get('merchant', ''), e.get('kind', ''))
+            if c != e['cat']: e['cat'] = c; n += 1
+    if n: save_data()
+    return n
+
+PICK = ['food', 'groceries', 'travel', 'shopping', 'fun', 'sports', 'bills', 'study', 'people', 'other']
 def cat_buttons(eid):
-    rows = [PICK[i:i + 4] for i in range(0, len(PICK), 4)]
+    rows = [PICK[i:i + 3] for i in range(0, len(PICK), 3)]
     return {'inline_keyboard': [[{'text': c, 'callback_data': f'cat|{eid}|{c}'} for c in r] for r in rows]
             + [[{'text': '✕ not an expense', 'callback_data': f'cat|{eid}|-'}]]}
 
-def expenses_text(month_offset=0):
-    today = dt.date.today()
-    y, m = today.year, today.month - month_offset
-    while m < 1: y, m = y - 1, m + 12
-    allrows = [e for e in data['expenses'] if e['date'][:7] == f'{y}-{m:02d}']
-    rows = [e for e in allrows if e.get('dir', 'out') == 'out' and e['cat'] != '-']
-    got = sum(e['amt'] for e in allrows if e.get('dir') == 'in')
+CAT_ICON = {'groceries': 'cart', 'shopping': 'cart', 'bills': 'receipt', 'other': 'tag'}
+MONTHS = {m: i for i, m in enumerate(['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'], 1)}
+
+def spends(start, end, cat=None):
+    """Money that went out between two dates (inclusive), skipping 'not an expense'."""
+    return [e for e in data['expenses'] if e.get('dir', 'out') == 'out' and e.get('cat') != '-'
+            and start <= dt.date.fromisoformat(e['date']) <= end and (cat is None or e.get('cat') == cat)]
+
+BRANDS = [('swiggy instamart', 'Swiggy Instamart'), ('instamart', 'Swiggy Instamart'), ('swiggy', 'Swiggy'), ('zomato', 'Zomato'),
+          ('zepto', 'Zepto'), ('blinkit', 'Blinkit'), ('bangalore metro', 'Namma Metro'), ('bmrcl', 'Namma Metro'),
+          ('district', 'District'), ('bookmyshow', 'BookMyShow'), ('amazon', 'Amazon'), ('flipkart', 'Flipkart'),
+          ('uber', 'Uber'), ('rapido', 'Rapido'), ('ola', 'Ola'), ('techmash', 'Playo'), ('playo', 'Playo'), ('munchmart', 'MunchMart')]
+def who(e):
+    n = (e.get('merchant') or e.get('note') or e.get('cat') or '?').strip()
+    low = n.lower()
+    return next((nice for k, nice in BRANDS if low.startswith(k) or f' {k}' in f' {low}'), n.title())
+
+def vs(now_amt, before_amt, label):
+    if not before_amt: return ''
+    pct = (now_amt - before_amt) / before_amt * 100
+    if abs(pct) < 3: return f'about the same as {label}'
+    return f"{'▲' if pct > 0 else '▼'} {abs(pct):.0f}% vs {label}"
+
+def month_bounds(y, m):
+    first = dt.date(y, m, 1)
+    nxt = dt.date(y + (m == 12), m % 12 + 1, 1)
+    return first, nxt - dt.timedelta(days=1)
+
+def pay_rows(rows, today, limit=8):
+    out = []
+    for e in sorted(rows, key=lambda e: (e['date'], e.get('time', '')), reverse=True)[:limit]:
+        d = dt.date.fromisoformat(e['date'])
+        when = 'Today' if d == today else 'Yesterday' if d == today - dt.timedelta(days=1) else d.strftime('%a %d %b')
+        out.append({'t': 'row', 'label': who(e), 'note': when, 'value': f"₹{e['amt']:,.0f}"})
+    return out
+
+def cat_bars(rows):
+    by, cnt = {}, {}
+    for e in rows:
+        by[e['cat']] = by.get(e['cat'], 0) + e['amt']; cnt[e['cat']] = cnt.get(e['cat'], 0) + 1
+    total = sum(by.values()) or 1; big = max(by.values() or [1])
+    return [{'t': 'bar', 'label': f"{c.title()}  ·  {cnt[c]}", 'value': f'₹{v:,.0f}  ·  {v / total * 100:.0f}%', 'frac': v / big}
+            for c, v in sorted(by.items(), key=lambda x: -x[1])], by
+
+def top_places(rows, n=5):
+    tot, cnt = {}, {}
+    for e in rows:
+        k = who(e); tot[k] = tot.get(k, 0) + e['amt']; cnt[k] = cnt.get(k, 0) + 1
+    return [{'t': 'row', 'label': k, 'note': f'{cnt[k]}×', 'value': f'₹{v:,.0f}'} for k, v in sorted(tot.items(), key=lambda x: -x[1])[:n]]
+
+def exp_buttons(by, extra):
+    cats = [c for c, _ in sorted(by.items(), key=lambda x: -x[1])][:6]
+    rows = [[{'text': c.title(), 'callback_data': f'exp|{c}{extra}'} for c in cats[i:i + 3]] for i in range(0, len(cats), 3)]
+    rows.append([{'text': 'This week', 'callback_data': 'exp|week'}, {'text': 'Last month', 'callback_data': 'exp|last month'},
+                 {'text': 'Recent', 'callback_data': 'exp|recent'}])
+    return {'inline_keyboard': rows}
+
+def expenses_text(arg=''):
+    """expenses [this month|last month|<month>|week|last week|recent] [<category>]"""
+    if isinstance(arg, int): arg = 'last month' if arg else ''
+    a = (arg or '').lower().strip(); today = dt.date.today()
+    cat = next((c for c in PICK if re.search(r'\b' + c + r'\b', a)), None)
+    if not cat:
+        for w in re.findall(r'[a-z]+', a):
+            if category(w) in CATS: cat = category(w); break
+    if re.search(r'\b(week|7 days)\b', a):
+        return week_spend(today - dt.timedelta(days=7) if 'last' in a else today, cat)
+    if re.search(r'\b(recent|latest)\b', a):
+        rows = [e for e in data['expenses'] if e.get('dir', 'out') == 'out' and e.get('cat') != '-']
+        return Pic({'icon': 'receipt', 'title': 'Recent payments', 'sub': 'last 12', 'blocks': pay_rows(rows, today, 12)}, 'Recent payments')
+    y, m = today.year, today.month
+    if 'last month' in a or 'previous month' in a:
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    else:
+        mm = next((MONTHS[w[:3]] for w in re.findall(r'[a-z]+', a) if w[:3] in MONTHS and len(w) >= 3), None)
+        if mm: y, m = (y - 1 if mm > today.month else y), mm
+    return month_spend(y, m, cat)
+
+def month_spend(y, m, cat=None):
+    today = dt.date.today(); first, last = month_bounds(y, m); cur = first <= today <= last
+    upto = today if cur else last
+    rows = spends(first, upto, cat)
+    name = first.strftime('%B'); title = (cat.title() + ' · ' if cat else '') + name
     if not rows:
-        return f'No expenses logged for {dt.date(y, m, 1):%B}.'
-    by = {}
-    for e in rows: by[e['cat']] = by.get(e['cat'], 0) + e['amt']
-    total = sum(by.values()); big = max(by.values())
-    blocks = [{'t': 'hero', 'big': f'₹{total:,.0f}', 'small': 'spent in ' + dt.date(y, m, 1).strftime('%B')}]
-    for c, v in sorted(by.items(), key=lambda x: -x[1]):
-        blocks.append({'t': 'bar', 'label': c.title(), 'value': f'₹{v:,.0f}', 'frac': v / big})
-    top = {}
-    for e in rows:
-        if e.get('merchant'): top[e['merchant']] = top.get(e['merchant'], 0) + e['amt']
-    if top:
-        blocks.append({'t': 'gap'})
-        blocks.append({'t': 'head', 'text': 'MOST PAID TO'})
-        for k, v in sorted(top.items(), key=lambda x: -x[1])[:5]:
-            blocks.append({'t': 'row', 'label': k.title(), 'value': f'₹{v:,.0f}', 'nosep': False})
-    foot = []
-    if month_offset == 0: foot.append(f'≈ ₹{total / today.day:,.0f} a day')
-    if got: foot.append(f'received ₹{got:,.0f}')
-    return Pic({'icon': 'cash', 'title': dt.date(y, m, 1).strftime('%B'), 'sub': f'{len(rows)} payments', 'blocks': blocks,
-                'foot': '  ·  '.join(foot)}, esc(f'{dt.date(y, m, 1):%B} · ₹{total:,.0f} spent'))
-    bars = [f'<code>{c[:8]:<8} {"▇" * max(1, round(8 * v / big)):<8} ₹{v:>6,.0f}</code>'
-            for c, v in sorted(by.items(), key=lambda x: -x[1])]
-    msg = card('💸', f'{dt.date(y, m, 1):%B}', f'₹{total:,.0f} spent', bars)
-    top = {}
-    for e in rows:
-        if e.get('merchant'): top[e['merchant']] = top.get(e['merchant'], 0) + e['amt']
-    if top:
-        msg += '\n\n' + card('🏪', 'Most paid to', '', [f'{esc(k.title()[:22])}  <b>₹{v:,.0f}</b>'
-                                                         for k, v in sorted(top.items(), key=lambda x: -x[1])[:5]])
-    foot = []
-    if month_offset == 0:
-        foot.append(f'≈ ₹{total / today.day:,.0f} a day')
-    if got:
-        foot.append(f'received ₹{got:,.0f}')
-    return msg + ('\n<i>' + '  ·  '.join(foot) + '</i>' if foot else '')
+        return Pic({'icon': 'cash', 'title': title, 'sub': 'nothing yet', 'blocks': [{'t': 'text', 'text': 'No spending logged.', 'dim': True}]}, esc(f'{title} · nothing'))
+    total = sum(e['amt'] for e in rows)
+    py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
+    pf, pl = month_bounds(py, pm)
+    prev_to = min(pl, pf + dt.timedelta(days=(upto - first).days)) if cur else pl
+    before = sum(e['amt'] for e in spends(pf, prev_to, cat)) if any(dt.date.fromisoformat(e['date']) <= pl and dt.date.fromisoformat(e['date']) >= pf for e in data['expenses']) else 0
+    cmp_ = vs(total, before, pf.strftime('%b') + (' by this date' if cur else ''))
+    blocks = [{'t': 'hero', 'big': f'₹{total:,.0f}', 'small': 'spent' + (' so far' if cur else '') + (f' · {cmp_}' if cmp_ else '')}]
+    daily = []
+    for k in range(last.day):
+        d = first + dt.timedelta(days=k)
+        daily.append(None if d > upto else sum(e['amt'] for e in rows if e['date'] == str(d)))
+    labels = {k: str(k + 1) for k in range(0, last.day, 7)}; labels[last.day - 1] = str(last.day)
+    blocks.append({'t': 'cols', 'vals': daily, 'labels': labels, 'hl': (today.day - 1) if cur else None, 'note': 'per day'})
+    days = (upto - first).days + 1
+    biggest = max(rows, key=lambda e: e['amt'])
+    tiles = [('cash', f'₹{total / days:,.0f}', 'a day on average')]
+    if cur and days < last.day:
+        tiles.append(('up', f'₹{total / days * last.day:,.0f}', 'by month end at this pace'))
+    else:
+        tiles.append(('receipt', str(len(rows)), 'payments'))
+    tiles.append(('fire', f"₹{biggest['amt']:,.0f}", 'biggest · ' + who(biggest)[:14]))
+    if cat:
+        tiles.append(('receipt', str(len(rows)), 'payments'))
+    else:
+        got = sum(e['amt'] for e in data['expenses'] if e.get('dir') == 'in' and first <= dt.date.fromisoformat(e['date']) <= upto)
+        tiles.append(('in', f'₹{got:,.0f}', 'received'))
+    blocks.append({'t': 'gap'}); blocks.append({'t': 'tiles', 'items': tiles})
+    if cat:
+        blocks.append({'t': 'head', 'text': 'TOP PLACES'}); blocks += top_places(rows, 4)
+        blocks.append({'t': 'gap'}); blocks.append({'t': 'head', 'text': 'PAYMENTS'}); blocks += pay_rows(rows, today, 10)
+        by = {}
+    else:
+        bars, by = cat_bars(rows)
+        blocks.append({'t': 'head', 'text': 'WHERE IT WENT'}); blocks += bars
+        blocks.append({'t': 'gap'}); blocks.append({'t': 'head', 'text': 'MOST PAID TO'}); blocks += top_places(rows)
+    foot = 'tap a category below for details' if not cat else f'send “expenses {name.lower()}” for everything'
+    pic = Pic({'icon': CAT_ICON.get(cat, 'cash') if CAT_ICON.get(cat) in cards.GLYPH else 'cash', 'title': title,
+               'sub': f'{len(rows)} payments', 'blocks': blocks, 'foot': foot},
+              esc(f'{title} · ₹{total:,.0f} spent'))
+    pic.markup = exp_buttons(by, '' if cur else ' ' + name.lower()) if not cat else {'inline_keyboard': [[
+        {'text': '← All of ' + name, 'callback_data': 'exp|' + ('' if cur else name.lower())},
+        {'text': 'This week', 'callback_data': f'exp|week {cat}'}]]}
+    return pic
+
+def week_spend(ref, cat=None):
+    today = dt.date.today(); start = ref - dt.timedelta(days=ref.weekday()); end = start + dt.timedelta(days=6)
+    upto = min(end, today); rows = spends(start, upto, cat)
+    label = 'This week' if start <= today <= end else f'Week of {start:%d %b}'
+    title = (cat.title() + ' · ' if cat else '') + label
+    total = sum(e['amt'] for e in rows)
+    ps = start - dt.timedelta(days=7)
+    before = sum(e['amt'] for e in spends(ps, ps + dt.timedelta(days=(upto - start).days), cat))
+    cmp_ = vs(total, before, 'last week' + (' so far' if upto < end else ''))
+    blocks = [{'t': 'hero', 'big': f'₹{total:,.0f}', 'small': 'spent' + (f' · {cmp_}' if cmp_ else '')}]
+    daily = [None if start + dt.timedelta(days=k) > upto else sum(e['amt'] for e in rows if e['date'] == str(start + dt.timedelta(days=k))) for k in range(7)]
+    blocks.append({'t': 'cols', 'vals': daily, 'labels': {k: (start + dt.timedelta(days=k)).strftime('%a') for k in range(7)},
+                   'hl': today.weekday() if start <= today <= end else None})
+    blocks.append({'t': 'gap'})
+    if rows:
+        if not cat:
+            bars, _ = cat_bars(rows); blocks.append({'t': 'head', 'text': 'WHERE IT WENT'}); blocks += bars; blocks.append({'t': 'gap'})
+        blocks.append({'t': 'head', 'text': 'PAYMENTS'}); blocks += pay_rows(rows, today, 10)
+    pic = Pic({'icon': 'week', 'title': title, 'sub': f'{start:%d %b} – {end:%d %b} · {len(rows)} payments', 'blocks': blocks,
+               'foot': f'≈ ₹{total / ((upto - start).days + 1):,.0f} a day' if rows else ''}, esc(f'{title} · ₹{total:,.0f}'))
+    pic.markup = {'inline_keyboard': [[{'text': 'Last week', 'callback_data': 'exp|last week' + (f' {cat}' if cat else '')},
+                                       {'text': 'This month', 'callback_data': 'exp|' + (cat or '')}]]}
+    return pic
 
 WMO = {0: '☀️ clear', 1: '🌤 mostly clear', 2: '⛅ partly cloudy', 3: '☁️ cloudy', 45: '🌫 fog', 48: '🌫 fog',
        51: '🌦 drizzle', 53: '🌦 drizzle', 55: '🌦 drizzle', 61: '🌧 rain', 63: '🌧 rain', 65: '🌧 heavy rain',
@@ -979,21 +1109,22 @@ def handle(text):
     # ---- expenses ----
     m = re.match(r'^(?:spent|paid)\s+(?:rs\.?|₹)?\s*(\d+(?:\.\d+)?)\s*(?:on|for)?\s*(.*)$', low)
     if m:
-        amt = float(m.group(1)); words = m.group(2).split(); cat = category(words[0]) if words else 'other'
+        amt = float(m.group(1)); cat = guess_category(m.group(2))
         data['expenses'].append({'date': str(now_ref().date()), 'amt': amt, 'cat': cat, 'note': m.group(2), 'dir': 'out', 'src': 'cash'})
         save_data(); push_undo({'t': 'exp'})
         month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-' and e['date'][:7] == str(dt.date.today())[:7])
-        return card('💸', f'₹{amt:,.0f}', esc(cat), [], f'₹{month:,.0f} spent this month')
+        api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(data['expenses'][-1].setdefault('id', os.urandom(5).hex())),
+            text=card('💸', f'₹{amt:,.0f}', esc(m.group(2) or cat), [f'🏷 <b>{cat}</b>'], f'₹{month:,.0f} spent this month · tap to change'))
+        save_data(); return ''
     if re.match(r'^(received|incoming|credits?|payments?|transactions?|paid|debits?)\b', low) and not re.match(r'^paid \d', low):
         return payments_pic(low)
     if low in ('digest', 'news', 'hn', 'tech news', 'hacker news'):
         dg = latest_digest(3)
         if not dg: return 'No digest email in the last 3 days.'
         send_digest(dg); return ''
-    if low in ('expenses', 'spending', 'money'):
-        return expenses_text()
-    if low in ('expenses last month', 'last month'):
-        return expenses_text(1)
+    m = re.match(r'^(?:expenses?|spending|spends|money|budget|last month)\b\s*(.*)$', low)
+    if m:
+        return expenses_text(('last month ' if low.startswith('last month') else '') + m.group(1))
     # ---- notes ----
     m = re.match(r'^/?note\s+(.+)$', t, re.I | re.S)
     if m:
@@ -1263,12 +1394,37 @@ def check_axis(announce=True):
                             and e['date'][:7] == tx['date'][:7])
                 api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']),
                     text=card('💸', f"₹{tx['amt']:,.0f}", esc(tx['merchant'].title()), [f"🏷 <b>{tx['cat']}</b>   ·   {tx['time']}"],
-                              f"₹{month:,.0f} this month · tap to recategorise"))
+                              f"₹{month:,.0f} this month · ₹{sum(e['amt'] for e in spends(dt.date.fromisoformat(tx['date']).replace(day=1), dt.date.today(), tx['cat'])):,.0f} on {tx['cat']} · tap to change"))
     finally:
         state['axis_seen'] = list(seen)[-500:]; save()
         try: M.logout()
         except Exception: pass
     return first
+
+def backfill_axis(since):
+    """Quietly import older Axis alerts (for month-to-month comparisons). Skips anything already saved."""
+    have = {e.get('id') for e in data['expenses']}; n = 0
+    M = gmail()
+    try:
+        _, d = M.search(None, f'(SINCE {since} FROM "alerts@axis.bank.in")')
+        ids = d[0].split()
+        for k in range(0, len(ids), 40):
+            _, got = M.fetch(b','.join(ids[k:k + 40]), '(BODY.PEEK[])')
+            for part in got:
+                if not isinstance(part, tuple): continue
+                tx = parse_axis(emaillib.message_from_bytes(part[1]))
+                if not tx: continue
+                tx['id'] = tx_id(tx)
+                if tx['id'] in have: continue
+                have.add(tx['id']); tx['src'] = 'axis'; tx['note'] = tx['merchant']
+                tx['cat'] = merchant_category(tx['merchant'], tx['kind']) if tx['dir'] == 'out' else 'in'
+                data['expenses'].append(tx); n += 1
+    finally:
+        try: M.logout()
+        except Exception: pass
+    data['expenses'].sort(key=lambda e: (e['date'], e.get('time', '')))
+    save_data()
+    return n
 
 def on_callback(cb):
     kind, eid, cat = (cb.get('data') or '').split('|') + ['', '']
@@ -1278,12 +1434,18 @@ def on_callback(cb):
         r = deliver(picks[int(eid)]) if eid.isdigit() and int(eid) < len(picks) else 'That list expired, search again.'
         if r: send(r)
         return
+    if kind == 'exp':
+        api('answerCallbackQuery', callback_query_id=cb['id'])
+        send(expenses_text(eid)); return
     if kind != 'cat':
         return
     e = next((x for x in data['expenses'] if x.get('id') == eid), None)
     if e:
-        e['cat'] = cat
+        e['cat'] = cat; e['manual'] = True
         if cat != '-' and e.get('merchant'):
+            for x in data['expenses']:                  # apply to that shop/person's other payments too
+                if x.get('merchant', '').upper() == e['merchant'].upper() and x.get('dir', 'out') == 'out' and not x.get('manual'):
+                    x['cat'] = cat
             data.setdefault('merchant_cats', {})[e['merchant'].upper()] = cat   # remember for next time
         save_data()
         label = 'not counted' if cat == '-' else cat
@@ -1347,6 +1509,13 @@ def check_digest():
         send_digest(dg)
 
 def axis_loop():
+    if not state.get('axis_backfill'):
+        try:
+            log('backfilled', backfill_axis((dt.date.today().replace(day=1) - dt.timedelta(days=95)).replace(day=1).strftime('%d-%b-%Y')),
+                'recategorized', recategorize())
+            state['axis_backfill'] = 1; save()
+        except Exception as e:
+            log('backfill error', e)
     while True:
         try:
             if owner():
@@ -1365,7 +1534,8 @@ def axis_loop():
 # ---------------- free local AI (Ollama) for normal sentences ----------------
 AI_PROMPT = '''You turn a user's message into ONE command for a personal assistant bot, or answer briefly.
 Today is {today}. Commands (exact syntax):
-today | tomorrow | week | next | day <date> | tasks | weather | reminders | expenses | expenses last month | notes | lists | undo
+today | tomorrow | week | next | day <date> | tasks | weather | reminders | notes | lists | undo
+expenses [this week|last week|last month|<month name>|recent] [food|groceries|travel|shopping|fun|bills|study|people|other]
 add <title> <day> <time> [for <N>m|<N>h]      (NEW calendar event; time range ok: 12:30-4pm; no time = all day)
 change <event words> to <new day/time/range>   (edit an EXISTING event; "it" = the last one touched)
 rename <event words> to <new title>
@@ -1389,6 +1559,9 @@ Examples:
 "put lunch with alex on saturday 1pm" -> {{"command": "add lunch with alex saturday 1pm"}}
 "need to buy milk and bread" -> {{"command": "list groceries milk, bread"}}
 "how much did I spend this month" -> {{"command": "expenses"}}
+"how much have I spent on food" -> {{"command": "expenses food"}}
+"what did I spend this week" -> {{"command": "expenses week"}}
+"spending in november on travel" -> {{"command": "expenses november travel"}}
 "will it rain tomorrow" -> {{"command": "weather"}}
 "whats my next class" -> {{"command": "next"}}
 "finished the DBMS assignment" -> {{"command": "done DBMS assignment"}}

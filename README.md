@@ -21,7 +21,7 @@ Everything runs locally. The only outside services are Telegram (the chat), Goog
 | 📅 **Calendar** | `today`, `tomorrow`, `week`, `next`, `friday`, `day 25 dec`. Add with `add gym friday 6-8pm`, edit with `move gym to 7pm`, `rename gym to leg day`, `cancel gym`. Works on your real Google Calendar. |
 | ✅ **Tasks** | Google Tasks: `task submit report friday`, `done report`, `tasks`. |
 | ⏰ **Reminders** | `remind me in 20 min to call mom`, `remind tomorrow 9am pay fees`. Also a heads-up 10 minutes before every event. |
-| 💸 **Expenses** | Reads Axis Bank UPI/card alert emails automatically, guesses the category and lets you fix it with one tap (it learns). `expenses`, `expenses last month`, `spent 100 chai` for cash. |
+| 💸 **Expenses** | Reads Axis Bank UPI/card alert emails automatically (and imports the last 3 months once), guesses the category from the shop name and lets you fix it with one tap; it learns and applies the fix to that shop's other payments. The `expenses` card shows a per-day chart, comparison with last month at the same date, daily average, month-end projection, biggest payment, money received, category split and top places, with buttons to drill in. Also `expenses week`, `expenses last month`, `expenses november`, `expenses food`, `expenses recent`, and `spent 100 chai` for cash. |
 | 💰 **Payments** | `received today`, `received sam`, `paid yesterday`, `paid swiggy this month`, `payments this week`. |
 | 💻 **Laptop** | Battery, temperature, CPU, RAM, disk, Wi-Fi, the apps using the most, and connected devices. |
 | 📎 **Files** | `send me dbms report pdf` finds a file on the laptop and sends it. Send the bot a photo or file to save it on the laptop. |

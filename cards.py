@@ -36,7 +36,9 @@ GLYPH = {'calendar': '\U000F00ED', 'today': '\U000F00F6', 'week': '\U000F0A33', 
          'battery': '\U000F0079', 'charging': '\U000F0084', 'therm': '\U000F050F', 'memory': '\U000F035B',
          'chip': '\U000F061A', 'lock': '\U000F033E', 'unlock': '\U000F033F', 'timer': '\U000F051B',
          'next': '\U000F04AD', 'alert': '\U000F0028', 'water': '\U000F058C', 'store': '\U000F04DC',
-         'plug': '\U000F06A5', 'disk': '\U000F02CA', 'wifi': '\U000F05A9', 'bell': '\U000F009A', 'sun': '\U000F05A8'}
+         'plug': '\U000F06A5', 'disk': '\U000F02CA', 'wifi': '\U000F05A9', 'bell': '\U000F009A', 'sun': '\U000F05A8',
+         'up': '\U000F0535', 'down': '\U000F0533', 'cart': '\U000F0110', 'wallet': '\U000F0584', 'fire': '\U000F0238',
+         'receipt': '\U000F0449', 'tag': '\U000F04F9', 'in': '\U000F0045'}
 
 _fc = {}
 def font(size, weight='Regular', italic=False, icons=False):
@@ -260,9 +262,29 @@ def _draw_block(c, b, standalone=False, first=False, last=False):
         c.d.rounded_rectangle((L, by, R, by + 8 * S), radius=4 * S, fill=LINE)
         c.d.rounded_rectangle((L, by, L + max(8 * S, (R - L) * b['frac']), by + 8 * S), radius=4 * S, fill=b.get('color', c.accent))
         c.y = by + 8 * S + 10 * S; return
+    if t == 'cols':
+        vals = b['vals']; n = len(vals); top = c.y + 14 * S; h = 74 * S
+        mx = max([v for v in vals if v] or [1]); gap = 3 * S if n > 14 else 8 * S
+        bw = (R - L - gap * (n - 1)) / n
+        for k, v in enumerate(vals):
+            x0 = L + k * (bw + gap)
+            if v is None:
+                c.d.rounded_rectangle((x0, top + h - 3 * S, x0 + bw, top + h), radius=1 * S, fill=LINE); continue
+            bh = max(3 * S, h * v / mx) if v else 3 * S
+            col = c.accent if k == b.get('hl') else (FAINT if not v else tuple(int(x * 0.55) + 20 for x in c.accent))
+            c.d.rounded_rectangle((x0, top + h - bh, x0 + bw, top + h), radius=min(3 * S, bw / 2), fill=col)
+        for k, lab in (b.get('labels') or {}).items():
+            x0 = L + k * (bw + gap) + bw / 2; w = c.width(lab, font(11))
+            c.text(min(max(L, x0 - w / 2), R - w), top + h + 6 * S, lab, font(11), DIM)
+        if b.get('note'):
+            c.text(R - c.width(b['note'], font(11, italic=True)), c.y + 2 * S, b['note'], font(11, italic=True), FAINT)
+        c.y = top + h + 26 * S; return
     if t == 'row':
         top = c.y + 11 * S
         vf = font(15, 'SemiBold'); vw = c.width(b['value'], vf)
-        c.text(L, top, c.fit(b['label'], font(15), R - L - vw - 16 * S, 1)[0], font(15), TEXT)
+        lw = R - L - vw - 16 * S
+        if b.get('note'):
+            nw = c.width(b['note'], font(13)); c.text(R - vw - 14 * S - nw, top + 2 * S, b['note'], font(13), FAINT); lw -= nw + 14 * S
+        c.text(L, top, c.fit(b['label'], font(15), lw, 1)[0], font(15), TEXT)
         c.text(R - vw, top, b['value'], vf, b.get('color', TEXT))
         c.y = top + 22 * S + 10 * S; return
