@@ -504,6 +504,81 @@ def expenses_text(arg=''):
         if mm: y, m = (y - 1 if mm > today.month else y), mm
     return month_spend(y, m, cat)
 
+# ---------------- monthly budget: allowance in, savings goal, what's left ----------------
+def budget_cfg():
+    return data.setdefault('budget', {'income': 6000, 'goal': 1000})
+
+def money_month(y, m, upto=None):
+    """(money in, money out) for a month. Everything counts: allowance, friends paying back, every payment.
+    Payments marked 'not counted' are skipped."""
+    first, last = month_bounds(y, m); upto = min(upto or last, last)
+    ins = outs = 0.0
+    for e in data['expenses']:
+        d = e.get('date', '')
+        if not (str(first) <= d <= str(upto)): continue
+        if e.get('dir') == 'in': ins += e['amt']
+        elif e.get('cat') != '-': outs += e['amt']
+    return ins, outs
+
+def budget_now(today=None):
+    """Where this month stands. The allowance counts as 'expected' until a payment that size arrives."""
+    today = today or dt.date.today(); cfg = budget_cfg()
+    first, last = month_bounds(today.year, today.month)
+    ins, outs = money_month(today.year, today.month, today)
+    got_allowance = any(e.get('dir') == 'in' and e['amt'] >= 0.8 * cfg['income'] and e['date'][:7] == str(today)[:7]
+                        for e in data['expenses'])
+    expected = 0 if got_allowance else cfg['income']
+    can_spend = ins + expected - cfg['goal']           # everything that came in, minus what you want to keep
+    left = can_spend - outs
+    days_left = (last - today).days + 1
+    return {'in': ins, 'expected': expected, 'out': outs, 'goal': cfg['goal'], 'income': cfg['income'],
+            'can_spend': can_spend, 'left': left, 'days_left': days_left, 'per_day': left / days_left,
+            'saved': ins + expected - outs, 'first': first, 'last': last}
+
+def budget_line(b=None):
+    b = b or budget_now()
+    if b['left'] >= 0:
+        return f"₹{b['left']:,.0f} left to spend · ₹{b['per_day']:,.0f}/day"
+    return f"₹{-b['left']:,.0f} over · eating into your ₹{b['goal']:,.0f} savings"
+
+def saved_history():
+    """Saved per finished month (money in − money out), oldest first."""
+    months = sorted({e['date'][:7] for e in data['expenses'] if e.get('date')})
+    out = []
+    for ym in months:
+        y, m = int(ym[:4]), int(ym[5:7])
+        if ym >= str(dt.date.today())[:7]: continue
+        i, o = money_month(y, m); out.append((dt.date(y, m, 1), i - o))
+    return out
+
+def budget_pic():
+    b = budget_now(); today = dt.date.today()
+    ok = b['left'] >= 0
+    blocks = [{'t': 'hero', 'big': f"₹{abs(b['left']):,.0f}",
+               'small': (f"left to spend this month · ₹{b['per_day']:,.0f} a day for {b['days_left']} days" if ok
+                         else f"over budget · ₹{b['goal']:,.0f} savings goal at risk")}]
+    spent_frac = b['out'] / b['can_spend'] if b['can_spend'] > 0 else 1
+    colr = cards.RED if spent_frac > 1 else cards.YELLOW if spent_frac > 0.8 else None
+    bar = {'t': 'bar', 'label': 'Spent of what you can spend', 'value': f"₹{b['out']:,.0f} / ₹{max(b['can_spend'], 0):,.0f}",
+           'frac': min(max(spent_frac, 0), 1)}
+    if colr: bar['color'] = colr
+    blocks += [{'t': 'gap'}, bar]
+    other = b['in'] - (0 if b['expected'] else min(b['in'], b['income']))
+    tiles = [('in', f"₹{b['in'] + b['expected']:,.0f}", 'in' + (' · allowance due' if b['expected'] else f" · ₹{other:,.0f} from others" if other > 0 else '')),
+             ('cash', f"₹{b['out']:,.0f}", 'spent'),
+             ('wallet', f"₹{max(b['saved'], 0):,.0f}", f"saved so far · goal ₹{b['goal']:,.0f}"),
+             ('fire', f"₹{b['out'] / today.day:,.0f}", 'spent a day so far')]
+    blocks += [{'t': 'gap'}, {'t': 'tiles', 'items': tiles}]
+    hist = saved_history()
+    if hist:
+        blocks += [{'t': 'gap'}, {'t': 'head', 'text': 'SAVED EACH MONTH', 'note': f"total ₹{sum(max(v, 0) for _, v in hist):,.0f}"}]
+        for d, v in hist[-6:][::-1]:
+            blocks.append({'t': 'row', 'label': d.strftime('%B'), 'note': 'goal met' if v >= b['goal'] else f"₹{b['goal'] - v:,.0f} short",
+                           'value': (f'₹{v:,.0f}' if v >= 0 else f'−₹{-v:,.0f}')})
+    foot = f"₹{b['income']:,.0f} a month · keep ₹{b['goal']:,.0f} · change with “budget goal 1500”"
+    return Pic({'icon': 'wallet', 'title': 'Budget · ' + today.strftime('%B'), 'sub': 'on track' if ok else 'over',
+                'blocks': blocks, 'foot': foot}, esc(f"Budget · {budget_line(b)}"))
+
 def month_spend(y, m, cat=None):
     today = dt.date.today(); first, last = month_bounds(y, m); cur = first <= today <= last
     upto = today if cur else last
@@ -612,6 +687,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '✏️ <code>rename gym to leg day</code> · <code>cancel gym</code>\n'
         '✅ <code>task assignment friday</code> · <code>done assignment</code>\n'
         '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
+        '💰 <code>budget</code> <i>(what\'s left this month)</i> · <code>budget goal 1500</code> · <code>budget income 6000</code>\n'
         '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
         '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
         '📰 <code>digest</code> <i>(today\'s tech news; also arrives by itself each morning)</i>\n'
@@ -623,7 +699,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
 
 # persistent button grid under the message box
 BUTTONS = [['📅 Today', '🗓 Week', '⏭ Next', '💻 Laptop'],
-           ['✅ Tasks', '💸 Expenses', '📰 Digest'],
+           ['✅ Tasks', '💸 Expenses', '💰 Budget', '📰 Digest'],
            ['📝 Notes', '🛒 Lists', '🌤 Weather']]
 KEYBOARD = {'keyboard': [[{'text': b} for b in row] for row in BUTTONS], 'resize_keyboard': True, 'is_persistent': True,
             'input_field_placeholder': 'Tap a button or type…'}
@@ -1088,7 +1164,7 @@ def handle(text):
         dg = latest_digest(3)
         if not dg: return 'No digest email in the last 3 days.'
         send_digest(dg); return ''
-    m = re.match(r'^(?:expenses?|spending|spends|money|budget|last month)\b\s*(.*)$', low)
+    m = re.match(r'^(?:expenses?|spending|spends|money|last month)\b\s*(.*)$', low)
     if m:
         return expenses_text(('last month ' if low.startswith('last month') else '') + m.group(1))
     # ---- notes ----
@@ -1140,6 +1216,12 @@ def handle(text):
         del data['lists'][m.group(1)]; save_data(); return f'Cleared {esc(m.group(1))}.'
     if low in ('weather', 'rain', 'temperature', 'temp'):
         return weather_pic()
+    m = re.match(r'^budget(?:\s+(goal|save|saving|savings|income|allowance)\s+₹?\s*([\d,]+))?\s*$', low)
+    if m:
+        if m.group(1):
+            key = 'income' if m.group(1) in ('income', 'allowance') else 'goal'
+            budget_cfg()[key] = int(m.group(2).replace(',', '')); save_data()
+        return budget_pic()
     return None
 
 # ---------------- background: event heads-up + morning/evening summary ----------------
@@ -1157,7 +1239,17 @@ def background():
                     state['morning'] = str(now.date()); save()
                     td = dt.date.today(); due = [t for t in tasks() if t[0] and t[0] <= td]
                     extra = ([{'t': 'gap'}, {'t': 'head', 'text': 'DUE TODAY'}] + task_blocks(due, td)) if due else []
-                    send(day_pic(day0(), events(day0(), day0(1)), 'Good morning', 'sun', extra, umbrella_line()))
+                    try: money = '💰 ' + budget_line()
+                    except Exception: money = ''
+                    send(day_pic(day0(), events(day0(), day0(1)), 'Good morning', 'sun', extra,
+                                 '  ·  '.join(x for x in (umbrella_line(), money) if x)))
+                    if now.day == 1 and state.get('budget_month') != str(now.date())[:7]:
+                        state['budget_month'] = str(now.date())[:7]; save()
+                        lm = (now.date().replace(day=1) - dt.timedelta(days=1)); i_, o_ = money_month(lm.year, lm.month)
+                        g = budget_cfg()['goal']; v = i_ - o_
+                        send(card('💰', lm.strftime('%B') + ' done', '', [
+                            f"Saved <b>₹{v:,.0f}</b>" + (f" ✅ goal ₹{g:,.0f} met" if v >= g else f" · goal was ₹{g:,.0f}"),
+                            f"In ₹{i_:,.0f} · spent ₹{o_:,.0f}"], 'new month: send budget to see this month'))
                 if (now.hour, now.minute) >= EVENING and state.get('evening') != str(now.date()):
                     state['evening'] = str(now.date()); save()
                     tmr = dt.date.today() + dt.timedelta(days=1)
@@ -1345,7 +1437,8 @@ def check_axis(announce=True):
                 month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-'
                             and e['date'][:7] == tx['date'][:7])
                 api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']),
-                    text=card('💸', f"₹{tx['amt']:,.0f}", esc(tx['merchant'].title()), [f"🏷 <b>{tx['cat']}</b>   ·   {tx['time']}"],
+                    text=card('💸', f"₹{tx['amt']:,.0f}", esc(tx['merchant'].title()), [f"🏷 <b>{tx['cat']}</b>   ·   {tx['time']}",
+                                                                                    f"💰 {budget_line()}"],
                               f"₹{month:,.0f} this month · ₹{sum(e['amt'] for e in spends(dt.date.fromisoformat(tx['date']).replace(day=1), dt.date.today(), tx['cat'])):,.0f} on {tx['cat']} · tap to change"))
     finally:
         state['axis_seen'] = list(seen)[-500:]; save()
@@ -1499,6 +1592,7 @@ laptop     (laptop battery / charging / temperature / RAM)
 send me <file name words>     (find a file on the laptop and send it)
 task <title> [<day>]    done <part of task name>
 spent <amount> <category>
+budget     (how much is left to spend this month / savings goal)   budget goal <amount>   budget income <amount>
 note <text> | list <name> <item, item> | list <name> | got <item>
 Reply with JSON only: {{"command": "..."}} when a command fits; {{"calc": "<python arithmetic>"}} for any maths;
 otherwise {{"reply": "short friendly answer"}}. Never do arithmetic in your head. Use the commands' exact words.
@@ -1509,6 +1603,9 @@ Examples:
 "put lunch with alex on saturday 1pm" -> {{"command": "add lunch with alex saturday 1pm"}}
 "need to buy milk and bread" -> {{"command": "list groceries milk, bread"}}
 "how much did I spend this month" -> {{"command": "expenses"}}
+"how much can I still spend" -> {{"command": "budget"}}
+"am I on track to save this month" -> {{"command": "budget"}}
+"I want to save 1500 a month" -> {{"command": "budget goal 1500"}}
 "how much have I spent on food" -> {{"command": "expenses food"}}
 "what did I spend this week" -> {{"command": "expenses week"}}
 "spending in november on travel" -> {{"command": "expenses november travel"}}
