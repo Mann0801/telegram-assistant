@@ -378,14 +378,9 @@ def tasks_text(only_due=False):
                 'blocks': task_blocks(ts, today), 'foot': 'send “done <name>” to tick one off'}, esc(f'Tasks · {len(ts)} open'))
 
 # ---------------- attendance / expenses / notes / lists / weather ----------------
-CATS = {'food': 'food swiggy zomato lunch dinner breakfast snacks snack canteen chai coffee tea maggi dominos mcdonalds kfc starbucks restaurant cafe bakery burrito pizza biryani juice hotel dhaba eatery foods kitchen munch munchmart eatclub burger subway chaayos momos shawarma rolls dosa idli thali bistro diner bar pub tiffin mess wrap wraps swish condiments chips',
-        'groceries': 'groceries grocery instamart zepto blinkit bigbasket dmart general store stores mart supermarket kirana provision provisions honey dairy milk fruits vegetables zeptonow',
-        'sports': 'sports sport turf playo techmash climbing gym fitness fit badminton football cricket swimming',
-        'travel': 'travel auto uber ola rapido metro bus cab petrol fuel train bmrcl irctc redbus namma bmtc parking fastag',
-        'shopping': 'shopping amazon flipkart myntra clothes ajio meesho nykaa decathlon croma reliance lulu mall',
-        'fun': 'fun movie movies district bookmyshow pvr inox party game games netflix spotify steam',
-        'bills': 'bills recharge phone wifi rent electricity airtel jio bescom vi broadband',
-        'study': 'study books book stationery print printout xerox college fees'}
+CATS = {'food': 'food swiggy zomato lunch dinner breakfast snacks snack canteen chai coffee tea maggi dominos mcdonalds kfc starbucks restaurant cafe bakery burrito pizza biryani juice hotel dhaba eatery foods kitchen munch munchmart eatclub burger subway chaayos momos shawarma rolls dosa idli thali bistro diner bar pub tiffin mess wrap wraps swish condiments chips groceries grocery instamart zepto blinkit bigbasket dmart general store stores mart supermarket kirana provision provisions honey dairy milk fruits vegetables zeptonow',
+        'fun': 'fun movie movies district bookmyshow pvr inox party game games netflix spotify steam sports sport turf playo techmash climbing gym fitness fit badminton football cricket swimming',
+        'travel': 'travel auto uber ola rapido metro bus cab petrol fuel train bmrcl irctc redbus namma bmtc parking fastag'}
 def category(word):
     w = word.lower()
     return next((c for c, words in CATS.items() if w in words.split()), w)
@@ -402,13 +397,11 @@ def merchant_category(name, kind):
     if key in data.setdefault('merchant_cats', {}):
         return data['merchant_cats'][key]
     words = re.findall(r'[a-z]+', name.lower())
-    for c in ('groceries',):                      # 'swiggy instamart' is groceries, not food
-        if any(category(w) == c for w in words): return c
     for word in words:
         c = category(word)
         if c in CATS:
             return c
-    return 'people' if kind == 'P2A' else 'other'
+    return 'other'
 
 def recategorize():
     """Re-guess bank payments you never corrected by hand (after the word lists improve)."""
@@ -420,13 +413,47 @@ def recategorize():
     if n: save_data()
     return n
 
-PICK = ['food', 'groceries', 'travel', 'shopping', 'fun', 'sports', 'bills', 'study', 'people', 'other']
+PICK = ['food', 'fun', 'travel', 'other']
+OLD_CATS = {'groceries': 'food', 'sports': 'fun', 'shopping': 'other', 'bills': 'other', 'study': 'other', 'people': 'other'}
 def cat_buttons(eid):
-    rows = [PICK[i:i + 3] for i in range(0, len(PICK), 3)]
-    return {'inline_keyboard': [[{'text': c, 'callback_data': f'cat|{eid}|{c}'} for c in r] for r in rows]
-            + [[{'text': '✕ not an expense', 'callback_data': f'cat|{eid}|-'}]]}
+    return {'inline_keyboard': [[{'text': c, 'callback_data': f'cat|{eid}|{c}'} for c in PICK],
+                                [{'text': '✕ not an expense', 'callback_data': f'cat|{eid}|-'}]]}
 
-CAT_ICON = {'groceries': 'cart', 'shopping': 'cart', 'bills': 'receipt', 'other': 'tag'}
+def migrate_cats():
+    """Fold the old categories into food / fun / travel / other."""
+    n = 0
+    for e in data['expenses']:
+        if e.get('cat') in OLD_CATS: e['cat'] = OLD_CATS[e['cat']]; n += 1
+    mc = data.get('merchant_cats', {})
+    for k, v in list(mc.items()):
+        if v in OLD_CATS: mc[k] = OLD_CATS[v]
+    if n: save_data()
+    return n
+
+# ---- "other": ask what it was for ----
+def remember_alert(message_id, eid):
+    am = state.setdefault('alert_msgs', {}); am[str(message_id)] = eid
+    if len(am) > 150:
+        for k in list(am)[:-150]: am.pop(k)
+    save()
+
+def for_target(msg, text):
+    """The payment a message describes: a reply to a payment alert/question, or the answer right after tapping 'other'."""
+    rep_ = (msg.get('reply_to_message') or {}).get('message_id')
+    if rep_ and str(rep_) in state.get('alert_msgs', {}):
+        state.pop('await_for', None); return state['alert_msgs'][str(rep_)]
+    w = state.get('await_for')
+    if w and time.time() - w.get('ts', 0) < 900 and text.strip() not in BUTTON_CMD and not text.startswith('/'):
+        state.pop('await_for', None); save(); return w['id']
+    return None
+
+def set_for(eid, text):
+    e = next((x for x in data['expenses'] if x.get('id') == eid), None)
+    if not e: return 'That payment is gone.'
+    e['for'] = text.strip()[:80]; save_data()
+    return card('💸', f"₹{e['amt']:,.0f}", esc(who(e)), [f"🏷 <b>{e.get('cat', 'other')}</b> · for <b>{esc(e['for'])}</b> ✓"])
+
+CAT_ICON = {'other': 'tag'}
 MONTHS = {m: i for i, m in enumerate(['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'], 1)}
 
 def spends(start, end, cat=None):
@@ -459,7 +486,7 @@ def pay_rows(rows, today, limit=8):
     for e in sorted(rows, key=lambda e: (e['date'], e.get('time', '')), reverse=True)[:limit]:
         d = dt.date.fromisoformat(e['date'])
         when = 'Today' if d == today else 'Yesterday' if d == today - dt.timedelta(days=1) else d.strftime('%a %d %b')
-        out.append({'t': 'row', 'label': who(e), 'note': when, 'value': f"₹{e['amt']:,.0f}"})
+        out.append({'t': 'row', 'label': who(e) + (f" · {e['for']}" if e.get('for') else ''), 'note': when, 'value': f"₹{e['amt']:,.0f}"})
     return out
 
 def cat_bars(rows):
@@ -1436,10 +1463,13 @@ def check_axis(announce=True):
             if announce and not first and tx['dir'] == 'out':
                 month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-'
                             and e['date'][:7] == tx['date'][:7])
-                api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']),
+                r = api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']),
                     text=card('💸', f"₹{tx['amt']:,.0f}", esc(tx['merchant'].title()), [f"🏷 <b>{tx['cat']}</b>   ·   {tx['time']}",
-                                                                                    f"💰 {budget_line()}"],
+                                                                                    f"💰 {budget_line()}"]
+                                                                                   + (["✏️ <i>reply to this with what it was for</i>"] if tx['cat'] == 'other' else []),
                               f"₹{month:,.0f} this month · ₹{sum(e['amt'] for e in spends(dt.date.fromisoformat(tx['date']).replace(day=1), dt.date.today(), tx['cat'])):,.0f} on {tx['cat']} · tap to change"))
+                mid = (r or {}).get('result', {}).get('message_id')
+                if mid: remember_alert(mid, tx['id'])
     finally:
         state['axis_seen'] = list(seen)[-500:]; save()
         try: M.logout()
@@ -1495,7 +1525,16 @@ def on_callback(cb):
         save_data()
         label = 'not counted' if cat == '-' else cat
         api('editMessageText', chat_id=cb['message']['chat']['id'], message_id=cb['message']['message_id'],
-            parse_mode='HTML', text=card('💸', f"₹{e['amt']:,.0f}", esc(e['merchant'].title()), [f"🏷 <b>{label}</b> ✓"]))
+            parse_mode='HTML', text=card('💸', f"₹{e['amt']:,.0f}", esc(e['merchant'].title()),
+                                         [f"🏷 <b>{label}</b> ✓" + (f" · for <b>{esc(e['for'])}</b>" if e.get('for') else '')]))
+        if cat == 'other':
+            r = api('sendMessage', chat_id=owner(), parse_mode='HTML',
+                    text=f"✏️ What was <b>₹{e['amt']:,.0f}</b> to {esc(who(e))} for? Just type it.",
+                    reply_markup=json.dumps({'force_reply': True, 'input_field_placeholder': 'e.g. birthday gift, printouts'}))
+            state['await_for'] = {'id': eid, 'ts': time.time()}
+            mid = (r or {}).get('result', {}).get('message_id')
+            if mid: remember_alert(mid, eid)
+            else: save()
     api('answerCallbackQuery', callback_query_id=cb['id'])
 
 MY_EMAIL = ''
@@ -1580,7 +1619,7 @@ def axis_loop():
 AI_PROMPT = '''You turn a user's message into ONE command for a personal assistant bot, or answer briefly.
 Today is {today}. Commands (exact syntax):
 today | tomorrow | week | next | day <date> | tasks | weather | notes | lists | undo
-expenses [this week|last week|last month|<month name>|recent] [food|groceries|travel|shopping|fun|bills|study|people|other]
+expenses [this week|last week|last month|<month name>|recent] [food|fun|travel|other]
 add <title> <day> <time> [for <N>m|<N>h]      (NEW calendar event; time range ok: 12:30-4pm; no time = all day)
 change <event words> to <new day/time/range>   (edit an EXISTING event; "it" = the last one touched)
 rename <event words> to <new title>
@@ -1694,6 +1733,10 @@ def ask_ai(text, sent=None):
 
 def main():
     try:
+        log('categories folded', migrate_cats())
+    except Exception as e:
+        log('migrate cats', e)
+    try:
         fix_old_payments()
     except Exception as e:
         log('fix payments', e)
@@ -1744,6 +1787,9 @@ def main():
                 log('owner set')
             if chat != owner():
                 api('sendMessage', chat_id=chat, text='This is a private bot.'); continue
+            fe = for_target(msg, text)
+            if fe:
+                send(set_for(fe, text)); continue
             global SENT_AT
             sent = dt.datetime.fromtimestamp(msg.get('date', time.time())).astimezone()
             late = (dt.datetime.now().astimezone() - sent).total_seconds() > 120
