@@ -633,6 +633,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
         '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
         '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
+        '🧠 just ask: <i>“when did I last go to the turf?”</i> · <i>“what did the DBMS email say?”</i> · <i>“summarise my SE notes”</i>\n'
         '📰 <code>digest</code> <i>(today\'s tech news; also arrives by itself each morning)</i>\n'
         '📎 <code>send me dbms notes</code> <i>(finds the file on the laptop)</i>\n'
         '🎙 hold the mic and just say it: <i>“remind me at 6 to call mom”</i>\n'
@@ -982,6 +983,9 @@ def handle(text):
     t = BUTTON_CMD.get(text.strip(), text.strip()); low = t.lower().lstrip('/')
     if low in ('start', 'help', 'hi', 'hello', 'hey', 'menu'):
         return HELP
+    m = re.match(r'^(?:ask|q)\s+(.+)$', t, re.I | re.S)
+    if m:
+        return life(m.group(1))
     if low == 'today':
         return day_pic(day0(), events(day0(), day0(1)), 'Today')
     if low in ('tomorrow', 'tmrw'):
@@ -1550,6 +1554,8 @@ task <title> [<day>]    done <part of task name>
 spent <amount> <category>
 note <text> | list <name> <item, item> | list <name> | got <item>
 Reply with JSON only: {{"command": "..."}} when a command fits; {{"calc": "<python arithmetic>"}} for any maths;
+{{"ask": "<the question>"}} for a QUESTION that needs looking things up or combining info: past events ("when did I last…"),
+spending at a place over a period, what an email said, what's inside a file/notes, anything mixing calendar + money + files + email;
 otherwise {{"reply": "short friendly answer"}}. Never do arithmetic in your head. Use the commands' exact words.
 Examples:
 "am I free friday evening?" -> {{"command": "day friday"}}
@@ -1579,6 +1585,10 @@ Examples:
 "can you send me the dbms unit 3 pdf" -> {{"command": "send me dbms unit 3 pdf"}}
 Only use add for a NEW event. If the message is about an event that already exists, use change/rename/cancel.
 Upcoming events: {upcoming}
+"when did I last go to the turf" -> {{"ask": "when did I last go to the turf"}}
+"how much did I spend on food during the week of the movie" -> {{"ask": "how much did I spend on food during the week of the movie"}}
+"what did the college email about exams say" -> {{"ask": "what did the college email about exams say"}}
+"summarise chapter 3 of my dbms notes" -> {{"ask": "summarise chapter 3 of my dbms notes"}}
 "what is 15% of 2400" -> {{"calc": "0.15*2400"}}
 "split 1260 between 4 people" -> {{"calc": "1260/4"}}'''
 
@@ -1607,6 +1617,27 @@ def upcoming_titles():
     except Exception:
         return 'unknown'
 
+QUESTION_RE = re.compile(r'(\?\s*$)|^(when|what|how|did|do|does|was|were|is|are|have|has|who|where|which|why|find|summari[sz]e|explain|tell me|show me|list)\b', re.I)
+def looks_like_question(text):
+    return bool(QUESTION_RE.search(text.strip()))
+
+def life(question, sent=None):
+    """'Ask my life': local agent that looks things up across calendar, payments, notes, files and email."""
+    import brain
+    brain.setup(sys.modules[__name__])
+    try:
+        ans, used = brain.ask(question, sent, typing=lambda: api('sendChatAction', chat_id=owner(), action='typing'))
+    except Exception as e:
+        log('brain error', e)
+        return "Couldn't look that up right now (the AI isn't responding)."
+    if not ans:
+        return "I couldn't work that out. Try asking more specifically."
+    ans = html.escape(ans, quote=False)
+    ans = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', ans)
+    ans = re.sub(r'^\s*[-*]\s+', '• ', ans, flags=re.M)
+    foot = f'\n\n<i>🔎 {" · ".join(used)}</i>' if used else ''
+    return '🧠 ' + ans + foot
+
 def ask_ai(text, sent=None):
     try:
         api('sendChatAction', chat_id=owner(), action='typing')
@@ -1620,6 +1651,8 @@ def ask_ai(text, sent=None):
     except Exception as e:
         log('ai unavailable', e)
         return "Didn't get that. Send <code>help</code> to see what I can do."
+    if out.get('ask') or (out.get('reply') and looks_like_question(text)):
+        return life(text, sent)
     if out.get('command'):
         cmd = out['command'].strip()
         # small-model slips: "task X done" means tick it off; don't invent "last month"

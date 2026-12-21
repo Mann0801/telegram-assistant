@@ -29,6 +29,7 @@ Everything runs locally. The only outside services are Telegram (the chat), Goog
 | 📰 **Daily digest** | Forwards a digest email you send yourself every morning (e.g. a Hacker News digest) to Telegram as tidy, tap-to-expand stories. `digest` shows the latest one again. |
 | 🌤 **Weather** | Current weather plus today and tomorrow, and an umbrella warning in the morning summary. |
 | 🎙 **Voice notes** | Hold the mic and say anything. Transcribed on the laptop with Whisper, then handled like text. |
+| 🧠 **Ask anything** | Questions that need looking things up go to a small local agent (qwen3 4B) with read-only tools for the calendar, payments, notes/tasks/reminders, laptop files (it can read PDFs, docx, pptx, text) and Gmail. It picks the tools, combines the results and answers: "when did I last go to the turf?", "how much did I spend at swiggy since october?", "did I get any email about exams?", "summarise my SE commands.txt". `ask …` forces it. |
 | 🤖 **Plain English** | Anything that isn't an exact command goes to a small local model (qwen2.5 3B via Ollama), which turns it into a command. "did someone pay me today", "move the movie to 8", "what is 15% of 2400". |
 | ☀️ **Daily** | Morning summary at 7:30 and a preview of tomorrow at 21:00. |
 | ↩️ **Undo** | `undo` reverses the last add, edit, cancel, task, expense, note or reminder. |
@@ -41,13 +42,14 @@ It only talks to its owner: the first private chat that messages it. Anyone else
 Telegram app ⇄ Telegram servers ⇄ bot.py (on the laptop)
                                      ├─ Google Calendar / Tasks  (Evolution Data Server, GNOME Online Accounts)
                                      ├─ Gmail                    (IMAP + the same Google sign-in, for bank alerts)
-                                     ├─ Ollama  qwen2.5:3b       (local AI, GPU via Vulkan)
+                                     ├─ Ollama  qwen2.5:3b       (local AI: plain English → commands)
+                                     ├─ brain.py qwen3:4b-instruct (local agent with read-only lookup tools)
                                      ├─ faster-whisper small     (local speech-to-text)
                                      └─ cards.py                 (Pillow: draws the picture cards)
 ```
 
 1. `bot.py` long-polls Telegram. Messages sent while the laptop was off are kept by Telegram for 24 hours and answered when it comes back; "tomorrow" or "in 20 min" are read relative to when you sent them.
-2. A message is matched against exact commands first (instant). If nothing matches, the local model maps it to one of those commands. For maths, the model only writes the expression and the bot computes it.
+2. A message is matched against exact commands first (instant). If nothing matches, the local model maps it to one of those commands. For maths, the model only writes the expression and the bot computes it. Questions that need looking things up go to `brain.py`, which runs a tool-calling loop (up to 6 steps) over the calendar, payments, notes, files and Gmail and writes a short answer. The tools can only read; nothing is changed.
 3. Calendar and tasks go through Evolution Data Server, so the bot uses the Google account already signed in under GNOME Settings → Online Accounts. No separate Google Cloud project is needed.
 4. Bank alerts and the daily digest are read from Gmail every 5 minutes (only mail from the bank's alert address, and the digest you send yourself).
 5. Reminders, notes, lists and cash expenses are stored in `~/.config/telegram-assistant/data.json`.
@@ -56,7 +58,8 @@ Telegram app ⇄ Telegram servers ⇄ bot.py (on the laptop)
 
 - Linux with GNOME, signed into a Google account in Settings → Online Accounts (Calendar, Tasks and Mail enabled)
 - `python3` with PyGObject (`python3-gobject`), `evolution-data-server`, `python3-pillow`
-- [Ollama](https://ollama.com) with `qwen2.5:3b` (optional, for plain-English messages)
+- [Ollama](https://ollama.com) with `qwen2.5:3b` and `qwen3:4b-instruct` (optional, for plain English and questions)
+- `poppler-utils` (`pdftotext`) for reading PDFs
 - Python 3.11 for the voice venv (optional, for voice notes), and `ffmpeg`
 - Fonts: Adwaita Sans, a Nerd Font for the card icons (JetBrainsMono Nerd Font by default, or set `CARD_ICON_FONT`), Noto Emoji
 
@@ -74,7 +77,7 @@ Telegram app ⇄ Telegram servers ⇄ bot.py (on the laptop)
    printf '%s' 'YOUR_BOT_TOKEN' > ~/.config/telegram-assistant/token && chmod 600 ~/.config/telegram-assistant/token
    cp config.example.json ~/.config/telegram-assistant/config.json   # then edit city / coordinates
    ```
-4. Optional, plain English: `sudo dnf install ollama ollama-vulkan`, then `ollama pull qwen2.5:3b` and `systemctl --user enable --now ollama`.
+4. Optional, plain English: `sudo dnf install ollama ollama-vulkan`, then `ollama pull qwen2.5:3b`, `ollama pull qwen3:4b-instruct` and `systemctl --user enable --now ollama`.
 5. Start it: `systemctl --user enable --now telegram-assistant`
 6. Open your bot in Telegram and send `hi`. That chat becomes the owner.
 
@@ -102,9 +105,9 @@ and turn on Settings → Power → "Preserve battery health" so it holds at 80%.
 ## Resource use
 
 - Bot: ~30 MB RAM, ~0% CPU when idle
-- Ollama: ~110 MB idle; the 3B model takes ~2.3 GB while loaded and unloads after 10 idle minutes
+- Ollama: ~110 MB idle; each model takes ~2.3–3 GB while loaded and unloads after 10 idle minutes. Questions take ~5–25 s.
 - Voice: ~1 GB for a few seconds per voice note
-- Disk: ~1.9 GB for the AI model, ~0.9 GB for the voice model and its venv
+- Disk: ~4.4 GB for the two AI models, ~0.9 GB for the voice model and its venv
 
 ## Limitations
 
