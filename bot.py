@@ -1517,8 +1517,8 @@ def on_callback(cb):
     e = next((x for x in data['expenses'] if x.get('id') == eid), None)
     if e:
         e['cat'] = cat; e['manual'] = True
-        if cat != '-' and e.get('merchant'):
-            for x in data['expenses']:                  # apply to that shop/person's other payments too
+        if cat != '-' and e.get('merchant') and e.get('kind') != 'P2A':   # shops only: a friend can be paid for anything
+            for x in data['expenses']:                  # apply to that shop's other payments too
                 if x.get('merchant', '').upper() == e['merchant'].upper() and x.get('dir', 'out') == 'out' and not x.get('manual'):
                     x['cat'] = cat
             data.setdefault('merchant_cats', {})[e['merchant'].upper()] = cat   # remember for next time
