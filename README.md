@@ -1,6 +1,6 @@
 # Telegram Personal Assistant
 
-A private Telegram bot that runs on my Fedora laptop and works as a pocket assistant: calendar, tasks, UPI spending, files from the laptop, voice notes and a local AI, with replies drawn as picture cards.
+A self-hosted Telegram bot that runs on your own Linux laptop and works as a pocket assistant: calendar, tasks, UPI spending and a monthly budget, files from the laptop, voice notes and a local AI, with replies drawn as picture cards.
 
 Everything runs locally. The only outside services are Telegram (the chat), Google (calendar, tasks, mail, through the laptop's existing sign-in) and Open-Meteo (weather). The AI and speech-to-text models run on the laptop itself.
 
