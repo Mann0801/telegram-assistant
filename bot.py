@@ -607,43 +607,23 @@ def umbrella_line():
     except Exception:
         return ''
 
-def parse_reminder(text):
-    """'in 20 min to call mom' / '6pm take clothes out' / 'tomorrow 9am pay fees' -> (when, what)"""
-    t = re.sub(r'^\s*(me\s+)?', '', text, flags=re.I)
-    m = re.search(r'\bin (\d+(?:\.\d+)?) ?(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\b', t, re.I)
-    if m:
-        n = float(m.group(1)); u = m.group(2)[0].lower()
-        when = now_ref() + dt.timedelta(seconds=n if u == 's' else n * 60 if u == 'm' else n * 3600)
-        what = (t[:m.start()] + ' ' + t[m.end():]).strip()
-    else:
-        p = parse_when(t)
-        if not p:
-            return None
-        what, when, _, allday = p
-        if allday:
-            when = when.replace(hour=9)
-    what = re.sub(r'^(to|that|about)\s+', '', what.strip(), flags=re.I) or 'Reminder'
-    return when, what
-
 HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '📅 <code>add gym friday 6-8pm</code> · <code>move gym to 7pm</code>\n'
         '✏️ <code>rename gym to leg day</code> · <code>cancel gym</code>\n'
-        '⏰ <code>remind in 20 min call mom</code>\n'
         '✅ <code>task assignment friday</code> · <code>done assignment</code>\n'
         '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
         '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
         '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
-        '🧠 just ask: <i>“when did I last go to the turf?”</i> · <i>“what did the DBMS email say?”</i> · <i>“summarise my SE notes”</i>\n'
         '📰 <code>digest</code> <i>(today\'s tech news; also arrives by itself each morning)</i>\n'
         '📎 <code>send me dbms notes</code> <i>(finds the file on the laptop)</i>\n'
-        '🎙 hold the mic and just say it: <i>“remind me at 6 to call mom”</i>\n'
+        '🎙 hold the mic and just say it: <i>“move gym to 7pm”</i>\n'
         '↩️ <code>undo</code> · 📥 send a photo/file to save it on the laptop</blockquote>\n'
         '<i>More: </i><code>tomorrow</code> <code>friday</code> <code>day 25 dec</code> <code>expenses last month</code> '
         '<code>delnote 2</code> <code>help</code>')
 
 # persistent button grid under the message box
 BUTTONS = [['📅 Today', '🗓 Week', '⏭ Next', '💻 Laptop'],
-           ['✅ Tasks', '💸 Expenses', '⏰ Reminders'],
+           ['✅ Tasks', '💸 Expenses', '📰 Digest'],
            ['📝 Notes', '🛒 Lists', '🌤 Weather']]
 KEYBOARD = {'keyboard': [[{'text': b} for b in row] for row in BUTTONS], 'resize_keyboard': True, 'is_persistent': True,
             'input_field_placeholder': 'Tap a button or type…'}
@@ -983,9 +963,6 @@ def handle(text):
     t = BUTTON_CMD.get(text.strip(), text.strip()); low = t.lower().lstrip('/')
     if low in ('start', 'help', 'hi', 'hello', 'hey', 'menu'):
         return HELP
-    m = re.match(r'^(?:ask|q)\s+(.+)$', t, re.I | re.S)
-    if m:
-        return life(m.group(1))
     if low == 'today':
         return day_pic(day0(), events(day0(), day0(1)), 'Today')
     if low in ('tomorrow', 'tmrw'):
@@ -1041,8 +1018,8 @@ def handle(text):
             c, ics = open_task_comps()
             c2 = task_client(); r = c2.get_object_sync(u['uid'], None, None); ic = r[1] if isinstance(r, tuple) else r
             set_task_status(ic, c2, False); return 'Marked it as not done.'
-        if k in ('exp', 'note', 'remind'):
-            key = {'exp': 'expenses', 'note': 'notes', 'remind': 'reminders'}[k]
+        if k in ('exp', 'note'):
+            key = {'exp': 'expenses', 'note': 'notes'}[k]
             if data[key]: data[key].pop(); save_data()
             return 'Removed it.'
         if k == 'got':
@@ -1079,21 +1056,6 @@ def handle(text):
         if p:
             d0 = dt.datetime.combine(p[1].date(), dt.time()).astimezone()
             return day_pic(d0, events(d0, d0 + dt.timedelta(days=1)), d0.strftime('%A'), 'calendar')
-    # ---- reminders ----
-    m = re.match(r'^/?remind\b\s*(.*)$', t, re.I)
-    if m:
-        r = parse_reminder(m.group(1))
-        if not r:
-            return 'When? e.g. <code>remind me in 20 min to call mom</code>'
-        when, what = r
-        data['reminders'].append({'ts': when.timestamp(), 'text': what}); save_data(); push_undo({'t': 'remind'})
-        return card('⏰', 'Reminder set', '', [f'<b>{esc(what)}</b>', f'🕒 {when:%a %d %b · %H:%M}'])
-    if low == 'reminders':
-        rs = sorted(data['reminders'], key=lambda r: r['ts'])
-        if not rs:
-            return card('⏰', 'Reminders', '', ['<i>None set</i>'])
-        return card('⏰', 'Reminders', f'{len(rs)} upcoming', [
-            f"<code>{dt.datetime.fromtimestamp(r['ts']):%a %H:%M}</code>  {esc(r['text'])}" for r in rs])
     # ---- tasks ----
     m = re.match(r'^/?task\s+(.+)$', t, re.I)
     if m:
@@ -1180,7 +1142,7 @@ def handle(text):
         return weather_pic()
     return None
 
-# ---------------- background: reminders + morning summary ----------------
+# ---------------- background: event heads-up + morning/evening summary ----------------
 def background():
     while True:
         try:
@@ -1205,20 +1167,6 @@ def background():
         except Exception as e:
             log('background error', e)
         time.sleep(30)
-
-def reminder_loop():
-    while True:
-        try:
-            now = time.time(); due = [r for r in data['reminders'] if r['ts'] <= now]
-            if due and owner():
-                for r in due:
-                    send(card('🔔', 'Reminder', '', [f'<b>{esc(r["text"])}</b>']))
-                with lock:
-                    data['reminders'] = [r for r in data['reminders'] if r['ts'] > now]
-                save_data()
-        except Exception as e:
-            log('reminder error', e)
-        time.sleep(5)
 
 def save_file(msg):
     if msg.get('photo'):
@@ -1538,7 +1486,7 @@ def axis_loop():
 # ---------------- free local AI (Ollama) for normal sentences ----------------
 AI_PROMPT = '''You turn a user's message into ONE command for a personal assistant bot, or answer briefly.
 Today is {today}. Commands (exact syntax):
-today | tomorrow | week | next | day <date> | tasks | weather | reminders | notes | lists | undo
+today | tomorrow | week | next | day <date> | tasks | weather | notes | lists | undo
 expenses [this week|last week|last month|<month name>|recent] [food|groceries|travel|shopping|fun|bills|study|people|other]
 add <title> <day> <time> [for <N>m|<N>h]      (NEW calendar event; time range ok: 12:30-4pm; no time = all day)
 change <event words> to <new day/time/range>   (edit an EXISTING event; "it" = the last one touched)
@@ -1549,18 +1497,14 @@ payments [today|yesterday|this week] [name]   (all UPI payments in and out; "pai
 digest     (today's tech news / Hacker News digest)
 laptop     (laptop battery / charging / temperature / RAM)
 send me <file name words>     (find a file on the laptop and send it)
-remind <when> <what>    e.g. remind in 20 min to call mom / remind 6pm take clothes out
 task <title> [<day>]    done <part of task name>
 spent <amount> <category>
 note <text> | list <name> <item, item> | list <name> | got <item>
 Reply with JSON only: {{"command": "..."}} when a command fits; {{"calc": "<python arithmetic>"}} for any maths;
-{{"ask": "<the question>"}} for a QUESTION that needs looking things up or combining info: past events ("when did I last…"),
-spending at a place over a period, what an email said, what's inside a file/notes, anything mixing calendar + money + files + email;
 otherwise {{"reply": "short friendly answer"}}. Never do arithmetic in your head. Use the commands' exact words.
 Examples:
 "am I free friday evening?" -> {{"command": "day friday"}}
 "what's on today" -> {{"command": "today"}}
-"remind me to drink water in half an hour" -> {{"command": "remind in 30 min drink water"}}
 "paid 120 for auto" -> {{"command": "spent 120 travel"}}
 "put lunch with alex on saturday 1pm" -> {{"command": "add lunch with alex saturday 1pm"}}
 "need to buy milk and bread" -> {{"command": "list groceries milk, bread"}}
@@ -1585,10 +1529,6 @@ Examples:
 "can you send me the dbms unit 3 pdf" -> {{"command": "send me dbms unit 3 pdf"}}
 Only use add for a NEW event. If the message is about an event that already exists, use change/rename/cancel.
 Upcoming events: {upcoming}
-"when did I last go to the turf" -> {{"ask": "when did I last go to the turf"}}
-"how much did I spend on food during the week of the movie" -> {{"ask": "how much did I spend on food during the week of the movie"}}
-"what did the college email about exams say" -> {{"ask": "what did the college email about exams say"}}
-"summarise chapter 3 of my dbms notes" -> {{"ask": "summarise chapter 3 of my dbms notes"}}
 "what is 15% of 2400" -> {{"calc": "0.15*2400"}}
 "split 1260 between 4 people" -> {{"calc": "1260/4"}}'''
 
@@ -1607,7 +1547,7 @@ def calc(expr):
     v = ev(ast.parse(expr.replace('×', '*').replace('^', '**'), mode='eval').body)
     return f'{v:,.2f}'.rstrip('0').rstrip('.')
 
-ACTION_RE = r'^/?(add|remind|task|spent|paid|change|move)\b'
+ACTION_RE = r'^/?(add|task|spent|paid|change|move)\b'
 
 def upcoming_titles():
     try:
@@ -1617,31 +1557,10 @@ def upcoming_titles():
     except Exception:
         return 'unknown'
 
-QUESTION_RE = re.compile(r'(\?\s*$)|^(when|what|how|did|do|does|was|were|is|are|have|has|who|where|which|why|find|summari[sz]e|explain|tell me|show me|list)\b', re.I)
-def looks_like_question(text):
-    return bool(QUESTION_RE.search(text.strip()))
-
-def life(question, sent=None):
-    """'Ask my life': local agent that looks things up across calendar, payments, notes, files and email."""
-    import brain
-    brain.setup(sys.modules[__name__])
-    try:
-        ans, used = brain.ask(question, sent, typing=lambda: api('sendChatAction', chat_id=owner(), action='typing'))
-    except Exception as e:
-        log('brain error', e)
-        return "Couldn't look that up right now (the AI isn't responding)."
-    if not ans:
-        return "I couldn't work that out. Try asking more specifically."
-    ans = html.escape(ans, quote=False)
-    ans = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', ans)
-    ans = re.sub(r'^\s*[-*]\s+', '• ', ans, flags=re.M)
-    foot = f'\n\n<i>🔎 {" · ".join(used)}</i>' if used else ''
-    return '🧠 ' + ans + foot
-
 def ask_ai(text, sent=None):
     try:
         api('sendChatAction', chat_id=owner(), action='typing')
-        body = json.dumps({'model': MODEL, 'stream': False, 'format': 'json', 'keep_alive': '10m',
+        body = json.dumps({'model': MODEL, 'stream': False, 'format': 'json', 'keep_alive': '90s',
                            'options': {'temperature': 0},
                            'messages': [{'role': 'system', 'content': AI_PROMPT.format(today=(sent or dt.datetime.now()).strftime('%A %d %B %Y, %H:%M'), upcoming=upcoming_titles())},
                                         {'role': 'user', 'content': text}]}).encode()
@@ -1651,8 +1570,6 @@ def ask_ai(text, sent=None):
     except Exception as e:
         log('ai unavailable', e)
         return "Didn't get that. Send <code>help</code> to see what I can do."
-    if out.get('ask') or (out.get('reply') and looks_like_question(text)):
-        return life(text, sent)
     if out.get('command'):
         cmd = out['command'].strip()
         # small-model slips: "task X done" means tick it off; don't invent "last month"
@@ -1686,7 +1603,6 @@ def main():
     api('setMyCommands', commands=[{'command': c, 'description': d} for c, d in [
         ('today', 'today'), ('expenses', 'spending this month'), ('help', 'what you can type')]])
     threading.Thread(target=background, daemon=True).start()
-    threading.Thread(target=reminder_loop, daemon=True).start()
     threading.Thread(target=axis_loop, daemon=True).start()
     offset = state.get('offset', 0)
     log('running')
@@ -1734,7 +1650,7 @@ def main():
             global SENT_AT
             sent = dt.datetime.fromtimestamp(msg.get('date', time.time())).astimezone()
             late = (dt.datetime.now().astimezone() - sent).total_seconds() > 120
-            # questions about "today"/"next" should use the real time; adds/reminders use when you sent it
+            # questions about "today"/"next" should use the real time; adds use when you sent it
             SENT_AT = sent if late and re.match(ACTION_RE, text.strip(), re.I) else None
             try:
                 reply = handle(text)

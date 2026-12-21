@@ -4,7 +4,7 @@ set -e
 DEST=~/.local/share/telegram-assistant
 mkdir -p "$DEST" ~/.config/telegram-assistant ~/.config/systemd/user
 chmod 700 ~/.config/telegram-assistant
-cp bot.py brain.py cards.py stt.py "$DEST/"
+cp bot.py cards.py stt.py "$DEST/"
 cp systemd/telegram-assistant.service ~/.config/systemd/user/
 [ -f ~/.config/systemd/user/ollama.service ] || cp systemd/ollama.service ~/.config/systemd/user/
 [ -f ~/.config/telegram-assistant/config.json ] || cp config.example.json ~/.config/telegram-assistant/config.json
