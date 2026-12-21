@@ -727,7 +727,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
 # persistent button grid under the message box
 BUTTONS = [['📅 Today', '🗓 Week', '⏭ Next', '💻 Laptop'],
            ['✅ Tasks', '💸 Expenses', '💰 Budget', '📰 Digest'],
-           ['📝 Notes', '🛒 Lists', '🌤 Weather']]
+           ['🌤 Weather']]
 KEYBOARD = {'keyboard': [[{'text': b} for b in row] for row in BUTTONS], 'resize_keyboard': True, 'is_persistent': True,
             'input_field_placeholder': 'Tap a button or type…'}
 BUTTON_CMD = {b: b.split(' ', 1)[1].lower() for row in BUTTONS for b in row}
