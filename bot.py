@@ -725,9 +725,8 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '<code>delnote 2</code> <code>help</code>')
 
 # persistent button grid under the message box
-BUTTONS = [['📅 Today', '🗓 Week', '⏭ Next', '💻 Laptop'],
-           ['✅ Tasks', '💸 Expenses', '💰 Budget', '📰 Digest'],
-           ['🌤 Weather']]
+BUTTONS = [['🗓 Week', '✅ Tasks', '💻 Laptop', '🌤 Weather'],
+           ['💸 Expenses', '💰 Budget', '📰 Digest']]
 KEYBOARD = {'keyboard': [[{'text': b} for b in row] for row in BUTTONS], 'resize_keyboard': True, 'is_persistent': True,
             'input_field_placeholder': 'Tap a button or type…'}
 BUTTON_CMD = {b: b.split(' ', 1)[1].lower() for row in BUTTONS for b in row}
