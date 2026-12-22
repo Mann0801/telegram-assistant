@@ -510,6 +510,41 @@ def exp_buttons(by, extra):
                  {'text': 'Recent', 'callback_data': 'exp|recent'}])
     return {'inline_keyboard': rows}
 
+def money_view(y, m, what=None):
+    """what: None = overview, a category = its payments, 'in' = who sent money."""
+    today = dt.date.today(); first, last = month_bounds(y, m); upto = min(today, last)
+    name = first.strftime('%B'); tag = '' if (y, m) == (today.year, today.month) else ' ' + name.lower()
+    out = spends(first, upto)
+    got = [e for e in data['expenses'] if e.get('dir') == 'in' and str(first) <= e['date'] <= str(upto)]
+    back = [{'text': '← ' + name, 'callback_data': 'exp|' + tag.strip()}]
+    if what == 'in':
+        tot, cnt = {}, {}
+        for e in got:
+            k = who(e); tot[k] = tot.get(k, 0) + e['amt']; cnt[k] = cnt.get(k, 0) + 1
+        blocks = [{'t': 'hero', 'big': f"₹{sum(tot.values()):,.0f}", 'small': f'received in {name}'}]
+        blocks += [{'t': 'row', 'label': k, 'note': f'{cnt[k]}×', 'value': f'₹{v:,.0f}'} for k, v in sorted(tot.items(), key=lambda x: -x[1])]
+        if not got: blocks.append({'t': 'text', 'text': 'Nothing received yet.', 'dim': True})
+        pic = Pic({'icon': 'in', 'title': 'Received · ' + name, 'sub': f'{len(got)} payments', 'blocks': blocks}, esc(f'Received · {name}'))
+        pic.markup = {'inline_keyboard': [back]}; return pic
+    if what:
+        rows = [e for e in out if e.get('cat') == what]
+        blocks = [{'t': 'hero', 'big': f"₹{sum(e['amt'] for e in rows):,.0f}", 'small': f'{what} in {name}'}]
+        blocks += pay_rows(rows, today, 25) if rows else [{'t': 'text', 'text': 'Nothing here yet.', 'dim': True}]
+        pic = Pic({'icon': 'cash', 'title': what.title() + ' · ' + name, 'sub': f'{len(rows)} payments', 'blocks': blocks},
+                  esc(f'{what.title()} · {name}'))
+        pic.markup = {'inline_keyboard': [back]}; return pic
+    total = sum(e['amt'] for e in out); big = max([sum(e['amt'] for e in out if e['cat'] == c) for c in PICK] + [1])
+    blocks = [{'t': 'hero', 'big': f'₹{total:,.0f}', 'small': f'spent in {name}'}]
+    for c in PICK:
+        v = sum(e['amt'] for e in out if e['cat'] == c)
+        blocks.append({'t': 'bar', 'label': c.title(), 'value': f'₹{v:,.0f}', 'frac': v / big})
+    blocks += [{'t': 'gap'}, {'t': 'row', 'label': 'Received', 'note': f'{len(got)}×', 'value': f"+₹{sum(e['amt'] for e in got):,.0f}"}]
+    pic = Pic({'icon': 'cash', 'title': 'Money · ' + name, 'sub': f'{len(out)} payments', 'blocks': blocks},
+              esc(f'{name} · ₹{total:,.0f} spent'))
+    pic.markup = {'inline_keyboard': [[{'text': c.title(), 'callback_data': f'exp|{c}{tag}'} for c in PICK],
+                                      [{'text': 'Received', 'callback_data': f'exp|received{tag}'}]]}
+    return pic
+
 def expenses_text(arg=''):
     """expenses [this month|last month|<month>|week|last week|recent] [<category>]"""
     if isinstance(arg, int): arg = 'last month' if arg else ''
@@ -529,7 +564,8 @@ def expenses_text(arg=''):
     else:
         mm = next((MONTHS[w[:3]] for w in re.findall(r'[a-z]+', a) if w[:3] in MONTHS and len(w) >= 3), None)
         if mm: y, m = (y - 1 if mm > today.month else y), mm
-    return month_spend(y, m, cat)
+    if re.search(r'\b(received|in|got)\b', a): return money_view(y, m, 'in')
+    return money_view(y, m, cat)
 
 # ---------------- monthly budget: allowance in, savings goal, what's left ----------------
 def budget_cfg():
@@ -1462,19 +1498,14 @@ def check_axis(announce=True):
             if announce and not first and tx['dir'] == 'out':
                 month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-'
                             and e['date'][:7] == tx['date'][:7])
-                r = api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']),
-                    text=card('💸', f"₹{tx['amt']:,.0f}", esc(tx['merchant'].title()), [f"🏷 <b>{tx['cat']}</b>   ·   {tx['time']}",
-                                                                                    f"💰 {budget_line()}"]
-                                                                                   + (["✏️ <i>reply to this with what it was for</i>"] if tx['cat'] == 'other' else []),
-                              f"₹{month:,.0f} this month · ₹{sum(e['amt'] for e in spends(dt.date.fromisoformat(tx['date']).replace(day=1), dt.date.today(), tx['cat'])):,.0f} on {tx['cat']} · tap to change"))
+                line = f"💸 <b>₹{tx['amt']:,.0f}</b> to {esc(who(tx))} · {tx['cat']}"
+                if tx['cat'] == 'other': line += "\n<i>reply with what it was for</i>"
+                r = api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']), text=line)
                 mid = (r or {}).get('result', {}).get('message_id')
                 if mid: remember_alert(mid, tx['id'])
             elif announce and not first and tx['dir'] == 'in':
-                got = sum(e['amt'] for e in data['expenses'] if e.get('dir') == 'in' and e['date'][:7] == tx['date'][:7])
                 api('sendMessage', chat_id=owner(), parse_mode='HTML',
-                    text=card('💰', f"+₹{tx['amt']:,.0f}", 'from ' + esc(tx['merchant'].title()),
-                              [f"🕑 {tx['time']}", f"💰 {budget_line()}"],
-                              f"₹{got:,.0f} received this month"))
+                    text=f"💰 <b>+₹{tx['amt']:,.0f}</b> from {esc(who(tx))}")
     finally:
         state['axis_seen'] = list(seen)[-500:]; save()
         try: M.logout()
