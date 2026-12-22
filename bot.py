@@ -1469,6 +1469,12 @@ def check_axis(announce=True):
                               f"₹{month:,.0f} this month · ₹{sum(e['amt'] for e in spends(dt.date.fromisoformat(tx['date']).replace(day=1), dt.date.today(), tx['cat'])):,.0f} on {tx['cat']} · tap to change"))
                 mid = (r or {}).get('result', {}).get('message_id')
                 if mid: remember_alert(mid, tx['id'])
+            elif announce and not first and tx['dir'] == 'in':
+                got = sum(e['amt'] for e in data['expenses'] if e.get('dir') == 'in' and e['date'][:7] == tx['date'][:7])
+                api('sendMessage', chat_id=owner(), parse_mode='HTML',
+                    text=card('💰', f"+₹{tx['amt']:,.0f}", 'from ' + esc(tx['merchant'].title()),
+                              [f"🕑 {tx['time']}", f"💰 {budget_line()}"],
+                              f"₹{got:,.0f} received this month"))
     finally:
         state['axis_seen'] = list(seen)[-500:]; save()
         try: M.logout()
