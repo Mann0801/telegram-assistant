@@ -1299,10 +1299,11 @@ def handle(text):
             data['balance'] = {'amt': float(m.group(1).replace(',', '')), 'at': dt.datetime.now().strftime('%Y-%m-%d %H:%M')}; save_data()
         v = bank_now()
         if v is None: return 'Send <code>balance 9982</code> with what your bank app shows.'
-        b = data['balance']; since = [e for e in data['expenses'] if e.get('src') != 'cash' and f"{e['date']} {e.get('time', '00:00')}" >= b['at']]
-        i_ = sum(e['amt'] for e in since if e.get('dir') == 'in'); o_ = sum(e['amt'] for e in since if e.get('dir', 'out') == 'out')
-        when = dt.datetime.strptime(b['at'], '%Y-%m-%d %H:%M').strftime('%d %b %H:%M')
-        return f"🏦 <b>₹{v:,.2f}</b> in bank\n<i>since {when}: +₹{i_:,.0f} in · −₹{o_:,.0f} out</i>"
+        cfg = budget_cfg(); first = dt.date.today().replace(day=1)
+        spent = sum(e['amt'] for e in spends(first, dt.date.today()))
+        left = cfg['income'] - cfg['goal'] - spent
+        return (f"🏦 <b>₹{v:,.2f}</b> in bank\n"
+                + (f"💸 ₹{left:,.0f} left to spend this month" if left >= 0 else f"💸 ₹{-left:,.0f} over this month's ₹{cfg['income'] - cfg['goal']:,.0f}"))
     m = re.match(r'^budget(?:\s+(goal|save|saving|savings|income|allowance)\s+₹?\s*([\d,]+))?\s*$', low)
     if m:
         if m.group(1):
