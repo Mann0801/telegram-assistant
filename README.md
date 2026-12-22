@@ -1,6 +1,6 @@
 # Telegram Personal Assistant
 
-A self-hosted Telegram bot that runs on your own Linux laptop and works as a pocket assistant: calendar, tasks, UPI spending and a monthly budget, files from the laptop, voice notes and a local AI, with replies drawn as picture cards.
+A self-hosted Telegram bot that runs on your own Linux laptop and works as a pocket assistant: calendar, tasks, UPI spending and your bank balance, files from the laptop, voice notes and a local AI, with replies drawn as picture cards.
 
 Everything runs locally. The only outside services are Telegram (the chat), Google (calendar, tasks, mail, through the laptop's existing sign-in) and Open-Meteo (weather). The AI and speech-to-text models run on the laptop itself.
 
@@ -21,7 +21,7 @@ Everything runs locally. The only outside services are Telegram (the chat), Goog
 | 📅 **Calendar** | `today`, `tomorrow`, `week`, `next`, `friday`, `day 25 dec`. Add with `add gym friday 6-8pm`, edit with `move gym to 7pm`, `rename gym to leg day`, `cancel gym`. Works on your real Google Calendar, with a heads-up 10 minutes before every event. |
 | ✅ **Tasks** | Google Tasks: `task submit report friday`, `done report`, `tasks`. |
 | 💸 **Expenses** | Reads Axis Bank UPI/card alert emails automatically (and imports the last 3 months once), sorts each payment into food, fun, travel or other from the shop name and lets you fix it with one tap (tapping other asks what it was for, or reply to the alert with a note); it learns and applies the fix to that shop's other payments. The `expenses` card shows a per-day chart, comparison with last month at the same date, daily average, month-end projection, biggest payment, money received, category split and top places, with buttons to drill in. Also `expenses week`, `expenses last month`, `expenses november`, `expenses food`, `expenses recent`, and `spent 100 chai` for cash. |
-| 🎯 **Budget** | Set your monthly allowance and how much you want to keep (`budget income 6000`, `budget goal 1000`). `budget` shows what's left to spend this month and per day, counting everything that came in (allowance plus friends paying you back) minus everything spent, with a progress bar and how much you saved each past month. Payment alerts and the morning card show what's left, and on the 1st you get last month's result. |
+| 🏦 **Balance** | Send `balance 9982.36` once with what your bank app shows. Every Axis payment in or out then updates it, and alerts and the morning card show the current balance. |
 | 💰 **Payments** | `received today`, `received sam`, `paid yesterday`, `paid swiggy this month`, `payments this week`. |
 | 💻 **Laptop** | Battery, temperature, CPU, RAM, disk, Wi-Fi, the apps using the most, and connected devices. |
 | 📎 **Files** | `send me dbms report pdf` finds a file on the laptop and sends it. Send the bot a photo or file to save it on the laptop. |

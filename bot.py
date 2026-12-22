@@ -567,6 +567,21 @@ def expenses_text(arg=''):
     if re.search(r'\b(received|in|got)\b', a): return money_view(y, m, 'in')
     return money_view(y, m, cat)
 
+# ---------------- bank balance: set once, then follows every Axis payment ----------------
+def bank_now():
+    """Balance you set, plus money in and minus money out since then (None if never set)."""
+    b = data.get('balance')
+    if not b: return None
+    amt = b['amt']
+    for e in data['expenses']:
+        if e.get('src') == 'cash' or f"{e['date']} {e.get('time', '00:00')}" < b['at']: continue
+        amt += e['amt'] if e.get('dir') == 'in' else -e['amt']
+    return amt
+
+def bank_line():
+    v = bank_now()
+    return '' if v is None else f'🏦 ₹{v:,.2f} in bank'
+
 # ---------------- monthly budget: allowance in, savings goal, what's left ----------------
 def budget_cfg():
     return data.setdefault('budget', {'income': 6000, 'goal': 1000})
@@ -750,7 +765,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '✏️ <code>rename gym to leg day</code> · <code>cancel gym</code>\n'
         '✅ <code>task assignment friday</code> · <code>done assignment</code>\n'
         '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
-        '💰 <code>budget</code> <i>(what\'s left this month)</i> · <code>budget goal 1500</code> · <code>budget income 6000</code>\n'
+        '🏦 <code>balance</code> <i>(money in the bank)</i> · <code>balance 9982</code> <i>(set it)</i>\n'
         '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
         '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
         '📰 <code>digest</code> <i>(today\'s tech news; also arrives by itself each morning)</i>\n'
@@ -762,7 +777,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
 
 # persistent button grid under the message box
 BUTTONS = [['🗓 Week', '✅ Tasks', '💻 Laptop', '🌤 Weather'],
-           ['💸 Expenses', '💰 Budget', '📰 Digest']]
+           ['💸 Expenses', '🏦 Balance', '📰 Digest']]
 KEYBOARD = {'keyboard': [[{'text': b} for b in row] for row in BUTTONS], 'resize_keyboard': True, 'is_persistent': True,
             'input_field_placeholder': 'Tap a button or type…'}
 BUTTON_CMD = {b: b.split(' ', 1)[1].lower() for row in BUTTONS for b in row}
@@ -1278,6 +1293,16 @@ def handle(text):
         del data['lists'][m.group(1)]; save_data(); return f'Cleared {esc(m.group(1))}.'
     if low in ('weather', 'rain', 'temperature', 'temp'):
         return weather_pic()
+    m = re.match(r'^(?:balance|bank|bank balance)(?:\s+₹?\s*([\d,]+(?:\.\d+)?))?\s*$', low)
+    if m:
+        if m.group(1):
+            data['balance'] = {'amt': float(m.group(1).replace(',', '')), 'at': dt.datetime.now().strftime('%Y-%m-%d %H:%M')}; save_data()
+        v = bank_now()
+        if v is None: return 'Send <code>balance 9982</code> with what your bank app shows.'
+        b = data['balance']; since = [e for e in data['expenses'] if e.get('src') != 'cash' and f"{e['date']} {e.get('time', '00:00')}" >= b['at']]
+        i_ = sum(e['amt'] for e in since if e.get('dir') == 'in'); o_ = sum(e['amt'] for e in since if e.get('dir', 'out') == 'out')
+        when = dt.datetime.strptime(b['at'], '%Y-%m-%d %H:%M').strftime('%d %b %H:%M')
+        return f"🏦 <b>₹{v:,.2f}</b> in bank\n<i>since {when}: +₹{i_:,.0f} in · −₹{o_:,.0f} out</i>"
     m = re.match(r'^budget(?:\s+(goal|save|saving|savings|income|allowance)\s+₹?\s*([\d,]+))?\s*$', low)
     if m:
         if m.group(1):
@@ -1301,11 +1326,11 @@ def background():
                     state['morning'] = str(now.date()); save()
                     td = dt.date.today(); due = [t for t in tasks() if t[0] and t[0] <= td]
                     extra = ([{'t': 'gap'}, {'t': 'head', 'text': 'DUE TODAY'}] + task_blocks(due, td)) if due else []
-                    try: money = '💰 ' + budget_line()
+                    try: money = bank_line()
                     except Exception: money = ''
                     send(day_pic(day0(), events(day0(), day0(1)), 'Good morning', 'sun', extra,
                                  '  ·  '.join(x for x in (umbrella_line(), money) if x)))
-                    if now.day == 1 and state.get('budget_month') != str(now.date())[:7]:
+                    if False and now.day == 1 and state.get('budget_month') != str(now.date())[:7]:
                         state['budget_month'] = str(now.date())[:7]; save()
                         lm = (now.date().replace(day=1) - dt.timedelta(days=1)); i_, o_ = money_month(lm.year, lm.month)
                         g = budget_cfg()['goal']; v = i_ - o_
@@ -1498,14 +1523,14 @@ def check_axis(announce=True):
             if announce and not first and tx['dir'] == 'out':
                 month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-'
                             and e['date'][:7] == tx['date'][:7])
-                line = f"💸 <b>₹{tx['amt']:,.0f}</b> to {esc(who(tx))} · {tx['cat']}"
+                line = f"💸 <b>₹{tx['amt']:,.0f}</b> to {esc(who(tx))} · {tx['cat']}" + (f" · 🏦 ₹{bank_now():,.2f}" if bank_now() is not None else '')
                 if tx['cat'] == 'other': line += "\n<i>reply with what it was for</i>"
                 r = api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']), text=line)
                 mid = (r or {}).get('result', {}).get('message_id')
                 if mid: remember_alert(mid, tx['id'])
             elif announce and not first and tx['dir'] == 'in':
                 api('sendMessage', chat_id=owner(), parse_mode='HTML',
-                    text=f"💰 <b>+₹{tx['amt']:,.0f}</b> from {esc(who(tx))}")
+                    text=f"💰 <b>+₹{tx['amt']:,.0f}</b> from {esc(who(tx))}" + (f" · 🏦 ₹{bank_now():,.2f}" if bank_now() is not None else ''))
     finally:
         state['axis_seen'] = list(seen)[-500:]; save()
         try: M.logout()
@@ -1667,7 +1692,7 @@ laptop     (laptop battery / charging / temperature / RAM)
 send me <file name words>     (find a file on the laptop and send it)
 task <title> [<day>]    done <part of task name>
 spent <amount> <category>
-budget     (how much is left to spend this month / savings goal)   budget goal <amount>   budget income <amount>
+balance    (money in the bank)   balance <amount> (set it)
 note <text> | list <name> <item, item> | list <name> | got <item>
 Reply with JSON only: {{"command": "..."}} when a command fits; {{"calc": "<python arithmetic>"}} for any maths;
 otherwise {{"reply": "short friendly answer"}}. Never do arithmetic in your head. Use the commands' exact words.
@@ -1678,9 +1703,8 @@ Examples:
 "put lunch with alex on saturday 1pm" -> {{"command": "add lunch with alex saturday 1pm"}}
 "need to buy milk and bread" -> {{"command": "list groceries milk, bread"}}
 "how much did I spend this month" -> {{"command": "expenses"}}
-"how much can I still spend" -> {{"command": "budget"}}
-"am I on track to save this month" -> {{"command": "budget"}}
-"I want to save 1500 a month" -> {{"command": "budget goal 1500"}}
+"how much money do I have" -> {{"command": "balance"}}
+"my bank has 9982 now" -> {{"command": "balance 9982"}}
 "how much have I spent on food" -> {{"command": "expenses food"}}
 "what did I spend this week" -> {{"command": "expenses week"}}
 "spending in november on travel" -> {{"command": "expenses november travel"}}
