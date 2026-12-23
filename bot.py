@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Telegram assistant: Google Calendar + Google Tasks through GNOME's accounts (EDS).
 Only answers its owner (the first chat that messages it). Token: ~/.config/telegram-assistant/token"""
-import datetime as dt, html, json, os, re, subprocess, sys, threading, time, urllib.parse, urllib.request
+import datetime as dt, html, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, socket
 import gi
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cards
@@ -36,6 +36,21 @@ def now_ref():
 
 def log(*a):
     print(time.strftime('%F %T'), *a, flush=True)
+
+# Retry brief network drops (connection reset, timeouts) a couple of times before giving up.
+_urlopen = urllib.request.urlopen
+def _is_blip(e):
+    if isinstance(e, urllib.error.HTTPError): return False
+    r = getattr(e, 'reason', e)
+    return isinstance(r, (ConnectionError, TimeoutError, socket.timeout)) or isinstance(e, (ConnectionError, TimeoutError, socket.timeout))
+def _urlopen_retry(*a, **k):
+    for n in range(3):
+        try:
+            return _urlopen(*a, **k)
+        except Exception as e:
+            if n == 2 or not _is_blip(e): raise
+            time.sleep(1.5 * (n + 1))
+urllib.request.urlopen = _urlopen_retry
 
 def api(method, **params):
     data = urllib.parse.urlencode({k: (json.dumps(v) if isinstance(v, (list, dict)) else v)
@@ -1861,7 +1876,9 @@ def main():
                 if reply is None:
                     reply = ask_ai(text, sent if late else None)
             except Exception as e:
-                log('handle error', e); reply = f'Something went wrong: {esc(str(e))}'
+                log('handle error', e)
+                reply = ('Network hiccup, try that again in a moment.' if _is_blip(e)
+                         else f'Something went wrong: {esc(str(e))}')
             finally:
                 SENT_AT = None
             if late and isinstance(reply, Pic):
