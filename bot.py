@@ -619,13 +619,22 @@ def mab_now(today=None):
     today = today or dt.date.today(); target = mab_target()
     first, last = month_bounds(today.year, today.month)
     days = (last - first).days + 1
-    past = [bank_at(f'{first + dt.timedelta(days=i)} 23:59') for i in range((today - first).days)]
-    cur = bank_now(); left = days - len(past)
-    need = (target * days - sum(past)) / left
+    n_past = (today - first).days                          # days that have already closed
+    # If you gave the bank app's average, it covers the days before that date; only later days are worked out.
+    a = data.get('mab_anchor')
+    if a and a['date'][:7] == str(today)[:7] and a['date'] <= str(today):
+        ad = dt.date.fromisoformat(a['date']); k = (ad - first).days
+        total = a['avg'] * k + sum(bank_at(f'{ad + dt.timedelta(days=i)} 23:59') for i in range((today - ad).days))
+        estimate = False
+    else:
+        total = sum(bank_at(f'{first + dt.timedelta(days=i)} 23:59') for i in range(n_past))
+        estimate = data['balance']['at'][:10] > str(first)
+    cur = bank_now(); left = days - n_past
+    need = (target * days - total) / left
     return {'target': target, 'now': cur, 'need': need, 'left_days': left, 'days': days,
-            'avg': (sum(past) / len(past)) if past else cur,
-            'proj': (sum(past) + cur * left) / days,              # if the balance stays where it is
-            'estimate': data['balance']['at'][:10] > str(first), 'month': today.strftime('%B')}
+            'avg': total / n_past if n_past else cur,
+            'proj': (total + cur * left) / days,                  # if the balance stays where it is
+            'estimate': estimate, 'month': today.strftime('%B')}
 
 def mab_line(m=None):
     m = m or mab_now()
@@ -1361,6 +1370,11 @@ def handle(text):
         return (f"🏦 <b>₹{v:,.2f}</b> in bank\n"
                 + (f"💸 ₹{left:,.0f} left to spend this month" if left >= 0 else f"💸 ₹{-left:,.0f} over this month's ₹{cfg['income'] - cfg['goal']:,.0f}")
                 + ('\n' + mab_line() if data.get('balance') else ''))
+    m = re.match(r'^(?:mab|avg balance|average balance)\s+(?:avg|now|is|current)\s+₹?\s*([\d,]+(?:\.\d+)?)\s*$', low)
+    if m:
+        # the bank app's "current month average" so far: counts the days before today
+        data['mab_anchor'] = {'date': str(dt.date.today()), 'avg': float(m.group(1).replace(',', ''))}; save_data()
+        low = 'mab'
     m = re.match(r'^(?:mab|avg balance|average balance|min balance)(?:\s+₹?\s*([\d,]+))?\s*$', low)
     if m:
         if m.group(1): data['mab_target'] = int(m.group(1).replace(',', '')); save_data()
