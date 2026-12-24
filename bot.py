@@ -597,6 +597,45 @@ def bank_line():
     v = bank_now()
     return '' if v is None else f'🏦 ₹{v:,.2f} in bank'
 
+# ---------------- monthly average balance (banks average the closing balance of every day) ----------------
+def bank_at(when):
+    """Balance at a moment ('YYYY-MM-DD HH:MM'), worked out from the balance you set and the payments around it."""
+    b = data.get('balance')
+    if not b: return None
+    amt = b['amt']
+    for e in data['expenses']:
+        if e.get('src') == 'cash': continue
+        t = f"{e['date']} {e.get('time', '00:00')}"; sign = 1 if e.get('dir') == 'in' else -1
+        if b['at'] < t <= when: amt += sign * e['amt']          # after the set point: apply it
+        elif when < t <= b['at']: amt -= sign * e['amt']        # before it: undo it
+    return amt
+
+def mab_target():
+    return data.get('mab_target', 12000)
+
+def mab_now(today=None):
+    """Where this month's average balance stands and what you need to keep to reach the target."""
+    if not data.get('balance'): return None
+    today = today or dt.date.today(); target = mab_target()
+    first, last = month_bounds(today.year, today.month)
+    days = (last - first).days + 1
+    past = [bank_at(f'{first + dt.timedelta(days=i)} 23:59') for i in range((today - first).days)]
+    cur = bank_now(); left = days - len(past)
+    need = (target * days - sum(past)) / left
+    return {'target': target, 'now': cur, 'need': need, 'left_days': left, 'days': days,
+            'avg': (sum(past) / len(past)) if past else cur,
+            'proj': (sum(past) + cur * left) / days,              # if the balance stays where it is
+            'estimate': data['balance']['at'][:10] > str(first), 'month': today.strftime('%B')}
+
+def mab_line(m=None):
+    m = m or mab_now()
+    if not m: return ''
+    head = f"📊 Avg balance ₹{m['avg']:,.0f} so far · need ₹{m['target']:,.0f}"
+    if m['need'] <= 0: return head + f"\n✅ {m['month']}'s average is safe whatever you spend"
+    if m['now'] >= m['need']: return head + f"\n✅ On track: keep at least <b>₹{m['need']:,.0f}</b> for the last {m['left_days']} day{'s' * (m['left_days'] != 1)}"
+    return head + (f"\n⚠️ Short: you need <b>₹{m['need']:,.0f}</b> every day for the last {m['left_days']} day{'s' * (m['left_days'] != 1)}. "
+                   f"Add ₹{m['need'] - m['now']:,.0f} to get back on track")
+
 # ---------------- monthly budget: allowance in, savings goal, what's left ----------------
 def budget_cfg():
     return data.setdefault('budget', {'income': 6000, 'goal': 1000})
@@ -782,6 +821,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
         '🏦 <code>balance</code> <i>(money in the bank)</i> · <code>balance 9982</code> <i>(set it)</i>\n'
         '🧠 <code>coach</code> <i>(how your spending is going; also every Sunday 8 pm)</i>\n'
+        '📊 <code>mab</code> <i>(monthly average balance vs the ₹12k the bank needs)</i>\n'
         '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
         '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
         '📰 <code>digest</code> <i>(today\'s tech news; also arrives by itself each morning)</i>\n'
@@ -1319,7 +1359,16 @@ def handle(text):
         spent = sum(e['amt'] for e in spends(first, dt.date.today()))
         left = cfg['income'] - cfg['goal'] - spent
         return (f"🏦 <b>₹{v:,.2f}</b> in bank\n"
-                + (f"💸 ₹{left:,.0f} left to spend this month" if left >= 0 else f"💸 ₹{-left:,.0f} over this month's ₹{cfg['income'] - cfg['goal']:,.0f}"))
+                + (f"💸 ₹{left:,.0f} left to spend this month" if left >= 0 else f"💸 ₹{-left:,.0f} over this month's ₹{cfg['income'] - cfg['goal']:,.0f}")
+                + ('\n' + mab_line() if data.get('balance') else ''))
+    m = re.match(r'^(?:mab|avg balance|average balance|min balance)(?:\s+₹?\s*([\d,]+))?\s*$', low)
+    if m:
+        if m.group(1): data['mab_target'] = int(m.group(1).replace(',', '')); save_data()
+        mb = mab_now()
+        if not mb: return 'Send <code>balance 9982</code> first, with what your bank app shows.'
+        note = f"\n<i>Days before {dt.date.fromisoformat(data['balance']['at'][:10]):%d %b} are estimated from the balance you set.</i>" if mb['estimate'] else ''
+        return (f"📊 <b>Average balance · {mb['month']}</b>\nNeed ₹{mb['target']:,.0f} · so far ₹{mb['avg']:,.0f}\n"
+                f"If you spend nothing more: ₹{mb['proj']:,.0f}\n" + mab_line(mb).split('\n', 1)[1] + note)
     if low in ('coach', 'week check', 'how am i doing', 'spending'):
         return coach_text()
     m = re.match(r'^budget(?:\s+(goal|save|saving|savings|income|allowance)\s+₹?\s*([\d,]+))?\s*$', low)
@@ -1467,6 +1516,13 @@ def background():
                     msg = coach_nudge()
                     if msg and (not last or (now.date() - dt.date.fromisoformat(last)).days >= 3):
                         state['coach_nudged'] = wk; save(); send(msg)
+                if (now.hour, now.minute) >= COACH_NUDGE and state.get('mab_day') != wk:
+                    state['mab_day'] = wk; save()
+                    mb = mab_now(); last = state.get('mab_nudged')
+                    if mb and mb['need'] > 0 and mb['now'] < mb['need'] and (not last or (now.date() - dt.date.fromisoformat(last)).days >= 2):
+                        state['mab_nudged'] = wk; save()
+                        send(f"⚠️ Your balance (₹{mb['now']:,.0f}) is below the ₹{mb['need']:,.0f} you need each day to keep a ₹{mb['target']:,.0f} average in {mb['month']}. "
+                             f"Add ₹{mb['need'] - mb['now']:,.0f} to stay clear of the bank's charge.")
                 if (now.hour, now.minute) >= EVENING and state.get('evening') != str(now.date()):
                     state['evening'] = str(now.date()); save()
                     tmr = dt.date.today() + dt.timedelta(days=1)
@@ -1654,6 +1710,11 @@ def check_axis(announce=True):
                 month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-'
                             and e['date'][:7] == tx['date'][:7])
                 line = f"💸 <b>₹{tx['amt']:,.0f}</b> to {esc(who(tx))} · {tx['cat']}" + (f" · 🏦 ₹{bank_now():,.2f}" if bank_now() is not None else '')
+                try:
+                    mb = mab_now()
+                    if mb and mb['need'] > 0 and mb['now'] < mb['need']:
+                        line += f"\n⚠️ Below the ₹{mb['need']:,.0f} you need for the ₹{mb['target']:,.0f} average"
+                except Exception as e: log('mab error', e)
                 if tx['cat'] == 'other': line += "\n<i>reply with what it was for</i>"
                 r = api('sendMessage', chat_id=owner(), parse_mode='HTML', reply_markup=cat_buttons(tx['id']), text=line)
                 mid = (r or {}).get('result', {}).get('message_id')
