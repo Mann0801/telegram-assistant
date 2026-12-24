@@ -1405,6 +1405,34 @@ def coach_nudge(today=None):
                 f"₹{pace['per_day']:,.0f}/day for the rest of {pace['month']} gets you back on track.")
     return None
 
+# ---------------- heartbeat to the status page (optional) ----------------
+# Put the check-in URL in ~/.config/status/beat_url and its key in ~/.config/status/beat_key to turn this on.
+BEAT_URL_F = os.path.expanduser('~/.config/status/beat_url')
+BEAT_KEY_F = os.path.expanduser('~/.config/status/beat_key')
+
+def heartbeat_loop():
+    if not (os.path.exists(BEAT_KEY_F) and os.path.exists(BEAT_URL_F)): return
+    key = open(BEAT_KEY_F).read().strip(); STATUS_URL = open(BEAT_URL_F).read().strip()
+    while True:
+        try:
+            info = {}
+            try: info['battery'] = open('/sys/class/power_supply/BAT0/capacity').read().strip() + '%'
+            except OSError: pass
+            for h in os.listdir('/sys/class/hwmon'):
+                try:
+                    if open(f'/sys/class/hwmon/{h}/name').read().strip() == 'k10temp':
+                        info['cpu temp'] = f"{int(open(f'/sys/class/hwmon/{h}/temp1_input').read()) / 1000:.0f}°C"
+                except OSError: pass
+            up = float(open('/proc/uptime').read().split()[0])
+            info['laptop up'] = f'{up / 3600:.0f} h' if up >= 3600 else f'{up / 60:.0f} min'
+            req = urllib.request.Request(STATUS_URL, json.dumps(info).encode(),
+                                         {'authorization': f'Bearer {key}', 'content-type': 'application/json',
+                                          'user-agent': 'telegram-assistant-heartbeat'})
+            urllib.request.urlopen(req, timeout=20).close()
+        except Exception as e:
+            log('heartbeat error', e)
+        time.sleep(240)
+
 def background():
     while True:
         try:
@@ -1906,6 +1934,7 @@ def main():
         ('today', 'today'), ('expenses', 'spending this month'), ('help', 'what you can type')]])
     threading.Thread(target=background, daemon=True).start()
     threading.Thread(target=axis_loop, daemon=True).start()
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
     offset = state.get('offset', 0)
     log('running')
     while True:
