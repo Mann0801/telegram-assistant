@@ -828,7 +828,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '✏️ <code>rename gym to leg day</code> · <code>cancel gym</code>\n'
         '✅ <code>task assignment friday</code> · <code>done assignment</code>\n'
         '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
-        '🏦 <code>balance</code> <i>(money in the bank)</i> · <code>balance 9982</code> <i>(set it)</i>\n'
+        '🏦 <code>balance</code> <i>(money in the bank)</i> · <code>balance 5000</code> <i>(set it)</i>\n'
         '🧠 <code>coach</code> <i>(how your spending is going; also every Sunday 8 pm)</i>\n'
         '📊 <code>mab</code> <i>(monthly average balance vs the ₹12k the bank needs)</i>\n'
         '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
@@ -1363,7 +1363,7 @@ def handle(text):
         if m.group(1):
             data['balance'] = {'amt': float(m.group(1).replace(',', '')), 'at': dt.datetime.now().strftime('%Y-%m-%d %H:%M')}; save_data()
         v = bank_now()
-        if v is None: return 'Send <code>balance 9982</code> with what your bank app shows.'
+        if v is None: return 'Send <code>balance 5000</code> with what your bank app shows.'
         cfg = budget_cfg(); first = dt.date.today().replace(day=1)
         spent = sum(e['amt'] for e in spends(first, dt.date.today()))
         left = cfg['income'] - cfg['goal'] - spent
@@ -1379,7 +1379,7 @@ def handle(text):
     if m:
         if m.group(1): data['mab_target'] = int(m.group(1).replace(',', '')); save_data()
         mb = mab_now()
-        if not mb: return 'Send <code>balance 9982</code> first, with what your bank app shows.'
+        if not mb: return 'Send <code>balance 5000</code> first, with what your bank app shows.'
         note = f"\n<i>Days before {dt.date.fromisoformat(data['balance']['at'][:10]):%d %b} are estimated from the balance you set.</i>" if mb['estimate'] else ''
         return (f"📊 <b>Average balance · {mb['month']}</b>\nNeed ₹{mb['target']:,.0f} · so far ₹{mb['avg']:,.0f}\n"
                 f"If you spend nothing more: ₹{mb['proj']:,.0f}\n" + mab_line(mb).split('\n', 1)[1] + note)
@@ -1909,7 +1909,7 @@ Examples:
 "need to buy milk and bread" -> {{"command": "list groceries milk, bread"}}
 "how much did I spend this month" -> {{"command": "expenses"}}
 "how much money do I have" -> {{"command": "balance"}}
-"my bank has 9982 now" -> {{"command": "balance 9982"}}
+"my bank has 9982 now" -> {{"command": "balance 5000"}}
 "how much have I spent on food" -> {{"command": "expenses food"}}
 "what did I spend this week" -> {{"command": "expenses week"}}
 "spending in november on travel" -> {{"command": "expenses november travel"}}
