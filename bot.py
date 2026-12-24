@@ -1909,7 +1909,7 @@ Examples:
 "need to buy milk and bread" -> {{"command": "list groceries milk, bread"}}
 "how much did I spend this month" -> {{"command": "expenses"}}
 "how much money do I have" -> {{"command": "balance"}}
-"my bank has 9982 now" -> {{"command": "balance 5000"}}
+"my bank has 5000 now" -> {{"command": "balance 5000"}}
 "how much have I spent on food" -> {{"command": "expenses food"}}
 "what did I spend this week" -> {{"command": "expenses week"}}
 "spending in november on travel" -> {{"command": "expenses november travel"}}
