@@ -781,6 +781,7 @@ HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '✅ <code>task assignment friday</code> · <code>done assignment</code>\n'
         '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
         '🏦 <code>balance</code> <i>(money in the bank)</i> · <code>balance 9982</code> <i>(set it)</i>\n'
+        '🧠 <code>coach</code> <i>(how your spending is going; also every Sunday 8 pm)</i>\n'
         '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
         '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
         '📰 <code>digest</code> <i>(today\'s tech news; also arrives by itself each morning)</i>\n'
@@ -1319,6 +1320,8 @@ def handle(text):
         left = cfg['income'] - cfg['goal'] - spent
         return (f"🏦 <b>₹{v:,.2f}</b> in bank\n"
                 + (f"💸 ₹{left:,.0f} left to spend this month" if left >= 0 else f"💸 ₹{-left:,.0f} over this month's ₹{cfg['income'] - cfg['goal']:,.0f}"))
+    if low in ('coach', 'week check', 'how am i doing', 'spending'):
+        return coach_text()
     m = re.match(r'^budget(?:\s+(goal|save|saving|savings|income|allowance)\s+₹?\s*([\d,]+))?\s*$', low)
     if m:
         if m.group(1):
@@ -1328,6 +1331,80 @@ def handle(text):
     return None
 
 # ---------------- background: event heads-up + morning/evening summary ----------------
+# ---------------- spending coach: weekly check-in + a nudge when the month goes off pace ----------------
+COACH_WEEKLY = (6, 20, 0)      # Sunday 8 pm
+COACH_NUDGE = (21, 30)         # daily pace check
+
+def month_pace(today=None):
+    """How this month is going against allowance − savings goal."""
+    today = today or dt.date.today(); cfg = budget_cfg()
+    first, last = month_bounds(today.year, today.month)
+    spent = sum(e['amt'] for e in spends(first, today))
+    allowed = cfg['income'] - cfg['goal']
+    days = (last - first).days + 1; gone = (today - first).days + 1; left_days = days - gone + 1
+    # only project once there's a few days of data, or early spikes look like disasters
+    proj = spent / gone * days if gone >= 5 else None
+    left = allowed - spent
+    return {'spent': spent, 'allowed': allowed, 'left': left, 'per_day': max(left, 0) / left_days,
+            'proj': proj, 'save_proj': cfg['income'] - proj if proj is not None else None,
+            'goal': cfg['goal'], 'left_days': left_days, 'month': today.strftime('%B')}
+
+def coach_text(today=None):
+    today = today or dt.date.today()
+    start = today - dt.timedelta(days=6)
+    week = spends(start, today)
+    total = sum(e['amt'] for e in week)
+    pace = month_pace(today)
+    lines = [f'🧠 <b>Week check</b> · {start:%d %b} – {today:%d %b}']
+    if not week:
+        lines.append('No payments this week. Nothing to coach, nice.')
+    else:
+        lines.append(f'Spent <b>₹{total:,.0f}</b> in {len(week)} payment{"s" * (len(week) != 1)} · ₹{total / 7:,.0f}/day')
+        # where it went
+        by = {}
+        for e in week: by[e.get('cat') or 'other'] = by.get(e.get('cat') or 'other', 0) + e['amt']
+        top_cat, top_amt = max(by.items(), key=lambda kv: kv[1])
+        if len(by) > 1:
+            lines.append(f'Most went on <b>{esc(top_cat)}</b>: ₹{top_amt:,.0f} ({top_amt / total * 100:.0f}%)')
+        # compare with the weeks before, once there's history
+        prev = [sum(e['amt'] for e in spends(start - dt.timedelta(days=7 * k), today - dt.timedelta(days=7 * k)))
+                for k in (1, 2, 3, 4)]
+        prev = [x for x in prev if x > 0]
+        if len(prev) >= 2:
+            avg = sum(prev) / len(prev); diff = total - avg
+            if abs(diff) >= max(150, 0.15 * avg):
+                lines.append(f"{'▲' if diff > 0 else '▼'} ₹{abs(diff):,.0f} {'more' if diff > 0 else 'less'} than your usual week (₹{avg:,.0f})")
+        # one concrete thing to act on: the place you paid most often
+        places = {}
+        for e in week: places.setdefault(who(e), []).append(e['amt'])
+        name, amts = max(places.items(), key=lambda kv: (len(kv[1]), sum(kv[1])))
+        if len(amts) >= 3:
+            each = sum(amts) / len(amts)
+            lines.append(f'{len(amts)}× {esc(name)} this week (₹{sum(amts):,.0f}). One less a week saves ~₹{each * 4:,.0f}/month')
+        big = max(week, key=lambda e: e['amt'])
+        if big['amt'] >= 0.25 * total and len(week) > 1:
+            lines.append(f"Biggest: ₹{big['amt']:,.0f} · {esc(big.get('for') or who(big))}")
+    # the month
+    lines.append('')
+    if pace['left'] < 0:
+        lines.append(f"⚠️ {pace['month']}: ₹{-pace['left']:,.0f} over the ₹{pace['allowed']:,.0f} you can spend. That's coming out of your ₹{pace['goal']:,.0f} savings.")
+    elif pace['save_proj'] is not None and pace['save_proj'] < pace['goal']:
+        lines.append(f"⚠️ At this pace you'll save ₹{max(pace['save_proj'], 0):,.0f} in {pace['month']}, not ₹{pace['goal']:,.0f}. "
+                     f"Keep it under <b>₹{pace['per_day']:,.0f}/day</b> to get there.")
+    else:
+        lines.append(f"✅ {pace['month']} is on track: ₹{pace['left']:,.0f} left · ₹{pace['per_day']:,.0f}/day for {pace['left_days']} days")
+    return '\n'.join(lines)
+
+def coach_nudge(today=None):
+    """A short warning, only when the month has gone off pace."""
+    pace = month_pace(today)
+    if pace['left'] < 0:
+        return f"⚠️ You're ₹{-pace['left']:,.0f} over this month's ₹{pace['allowed']:,.0f}. Anything more comes out of your savings."
+    if pace['save_proj'] is not None and pace['save_proj'] < pace['goal'] - 100:
+        return (f"⚠️ Heads up: at this pace you'll save ₹{max(pace['save_proj'], 0):,.0f} this month, not ₹{pace['goal']:,.0f}. "
+                f"₹{pace['per_day']:,.0f}/day for the rest of {pace['month']} gets you back on track.")
+    return None
+
 def background():
     while True:
         try:
@@ -1353,6 +1430,15 @@ def background():
                         send(card('💰', lm.strftime('%B') + ' done', '', [
                             f"Saved <b>₹{v:,.0f}</b>" + (f" ✅ goal ₹{g:,.0f} met" if v >= g else f" · goal was ₹{g:,.0f}"),
                             f"In ₹{i_:,.0f} · spent ₹{o_:,.0f}"], 'new month: send budget to see this month'))
+                wk = str(now.date())
+                if (now.weekday(), now.hour, now.minute) >= COACH_WEEKLY and now.weekday() == COACH_WEEKLY[0] and state.get('coach_week') != wk:
+                    state['coach_week'] = wk; save(); send(coach_text())
+                if (now.hour, now.minute) >= COACH_NUDGE and state.get('coach_day') != wk:
+                    state['coach_day'] = wk; save()
+                    last = state.get('coach_nudged')
+                    msg = coach_nudge()
+                    if msg and (not last or (now.date() - dt.date.fromisoformat(last)).days >= 3):
+                        state['coach_nudged'] = wk; save(); send(msg)
                 if (now.hour, now.minute) >= EVENING and state.get('evening') != str(now.date()):
                     state['evening'] = str(now.date()); save()
                     tmr = dt.date.today() + dt.timedelta(days=1)
