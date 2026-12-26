@@ -816,12 +816,61 @@ def weather_text():
                     f"💧{d['precipitation_probability_max'][i]}%")
     return card(icon, 'Weather', CITY, body)
 
+# ---------------- rain warnings ----------------
+RAIN_PROB, RAIN_MM = 50, 0.2          # an hour counts as rainy at >= 50% chance and >= 0.2 mm expected
+RAIN_WINDOW = (7, 22)                  # only warn about rain between 7 am and 10 pm
+_rain_cache = {'at': 0, 'hours': []}
+
+def rain_hours():
+    """Next ~24 hours as (start, chance %, mm). Fetched at most every 15 minutes."""
+    if time.time() - _rain_cache['at'] > 900:
+        url = ('https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s'
+               '&hourly=precipitation_probability,precipitation&timezone=Asia%%2FKolkata&forecast_days=2' % (LAT, LON))
+        with urllib.request.urlopen(url, timeout=10) as r:
+            h = json.load(r)['hourly']
+        _rain_cache['hours'] = [(dt.datetime.fromisoformat(t), p or 0, m or 0)
+                                for t, p, m in zip(h['time'], h['precipitation_probability'], h['precipitation'])]
+        _rain_cache['at'] = time.time()
+    return _rain_cache['hours']
+
+def rain_spells(day):
+    """Rainy stretches on a day within RAIN_WINDOW: [(start, end, max chance), ...]."""
+    spells = []
+    for t, p, m in rain_hours():
+        if t.date() != day or not (RAIN_WINDOW[0] <= t.hour < RAIN_WINDOW[1]) or p < RAIN_PROB or m < RAIN_MM:
+            continue
+        if spells and spells[-1][1] == t:
+            spells[-1] = (spells[-1][0], t + dt.timedelta(hours=1), max(spells[-1][2], p))
+        else:
+            spells.append((t, t + dt.timedelta(hours=1), p))
+    return spells
+
+def _hr(t):
+    return t.strftime('%I %p').lstrip('0')
+
 def umbrella_line():
     try:
-        p = weather()['daily']['precipitation_probability_max'][0]
-        return f'☔ {p}% chance of rain, carry an umbrella' if p >= 50 else ''
+        sp = rain_spells(dt.date.today())
+        if not sp: return ''
+        when = ', '.join(_hr(a) if b - a <= dt.timedelta(hours=1) else f'{_hr(a)}–{_hr(b)}' for a, b, _ in sp[:3])
+        return f'☔ Rain likely {when} ({max(p for *_, p in sp)}%), take an umbrella'
     except Exception:
         return ''
+
+def rain_alert(now):
+    """'Rain in about an hour' heads-up, once per rainy stretch, at most twice a day."""
+    today = str(now.date()); sent = [x for x in state.get('rain_alerted', []) if x.startswith(today)]
+    if len(sent) >= 2: return None
+    for a, b, p in rain_spells(now.date()):
+        key = f'{a:%Y-%m-%d %H}'
+        if key in sent: continue
+        mins = (a - now.replace(tzinfo=None)).total_seconds() / 60
+        if -30 <= mins <= 75:
+            state['rain_alerted'] = state.get('rain_alerted', [])[-20:] + [key]; save()
+            soon = 'now' if mins <= 10 else f'in about {"an hour" if mins > 45 else f"{round(mins / 5) * 5} min"}'
+            till = f' until around {_hr(b)}' if b - a > dt.timedelta(hours=1) else ''
+            return f'🌧 Rain likely {soon} ({p}%){till}. Take an umbrella if you\'re heading out.'
+    return None
 
 HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
         '📅 <code>add gym friday 6-8pm</code> · <code>move gym to 7pm</code>\n'
@@ -1506,6 +1555,11 @@ def background():
                     if not allday and s > now and key not in state.setdefault('reminded', []):
                         state['reminded'] = state['reminded'][-200:] + [key]; save()
                         send(card('⏰', 'In 10 minutes', '', [f'<b>{esc(title)}</b>', f'🕒 {s:%H:%M}'] + ([f'📍 {esc(loc.split(",")[0])}'] if loc else [])))
+                if RAIN_WINDOW[0] <= now.hour < RAIN_WINDOW[1] and (now.hour, now.minute) >= MORNING:
+                    try:
+                        msg = rain_alert(now)
+                        if msg: send(msg)
+                    except Exception as e: log('rain error', e)
                 if (now.hour, now.minute) >= MORNING and state.get('morning') != str(now.date()):
                     state['morning'] = str(now.date()); save()
                     td = dt.date.today(); due = [t for t in tasks() if t[0] and t[0] <= td]
