@@ -97,7 +97,7 @@ def send(text):
             log('card render/send failed', e); text = text.caption or 'Something went wrong drawing that card.'
     try:
         api('sendMessage', chat_id=owner(), text=text, parse_mode='HTML', disable_web_page_preview='true',
-            reply_markup=KEYBOARD)
+            reply_markup=getattr(text, 'markup', None) or KEYBOARD)
     except Exception as e:
         log('send failed', e)
 
@@ -888,29 +888,27 @@ def rain_alert(now):
             return f'🌧 Rain likely {soon} ({p}%){till}. Take an umbrella if you\'re heading out.'
     return None
 
-HELP = ('💡 <b>HOW TO USE</b>   <i>tap a button, or type…</i>\n<blockquote>'
-        '📅 <code>add gym friday 6-8pm</code> · <code>move gym to 7pm</code>\n'
-        '✏️ <code>rename gym to leg day</code> · <code>cancel gym</code>\n'
-        '✅ <code>task assignment friday</code> · <code>done assignment</code>\n'
-        '💸 <code>spent 100 chai</code> <i>(cash; Axis payments log themselves)</i>\n'
-        '🏦 <code>balance</code> <i>(money in the bank)</i> · <code>balance 5000</code> <i>(set it)</i>\n'
-        '🧠 <code>coach</code> <i>(how your spending is going; also every Sunday 8 pm)</i>\n'
-        '📊 <code>mab</code> <i>(monthly average balance vs the ₹12k the bank needs)</i>\n'
-        '📝 <code>note …</code> · 🛒 <code>list groceries milk, eggs</code> · <code>got milk</code>\n'
-        '💻 <code>laptop</code> <i>(battery, temp, RAM)</i>\n'
-        '📰 <code>digest</code> <i>(today\'s tech news; also arrives by itself each morning)</i>\n'
-        '📎 <code>send me dbms notes</code> <i>(finds the file on the laptop)</i>\n'
-        '🎙 hold the mic and just say it: <i>“move gym to 7pm”</i>\n'
-        '↩️ <code>undo</code> · 📥 send a photo/file to save it on the laptop</blockquote>\n'
-        '<i>More: </i><code>tomorrow</code> <code>friday</code> <code>day 25 dec</code> <code>expenses last month</code> '
-        '<code>delnote 2</code> <code>help</code>')
+HELP = ('Tap a button, or just type or say it:\n\n'
+        'add gym friday 6-8pm · move gym to 7pm · cancel gym\n'
+        'task assignment friday · done assignment\n'
+        'spent 100 chai (cash; Axis logs itself)\n'
+        'balance 5000 (set it) · mab · coach\n'
+        'note … · list groceries milk, eggs\n'
+        'digest · weather · send me dbms notes\n'
+        'undo')
 
 # persistent button grid under the message box
-BUTTONS = [['🗓 Week', '✅ Tasks', '💻 Laptop', '🌤 Weather'],
-           ['💸 Expenses', '🏦 Balance', '📰 Digest']]
+BUTTONS = [['Week', 'Tasks', 'Money', 'Laptop']]
 KEYBOARD = {'keyboard': [[{'text': b} for b in row] for row in BUTTONS], 'resize_keyboard': True, 'is_persistent': True,
-            'input_field_placeholder': 'Tap a button or type…'}
-BUTTON_CMD = {b: b.split(' ', 1)[1].lower() for row in BUTTONS for b in row}
+            'input_field_placeholder': 'Message'}
+BUTTON_CMD = {b: b.lower() for row in BUTTONS for b in row}
+# old buttons still typed or tapped from history keep working
+BUTTON_CMD.update({'🗓 Week': 'week', '✅ Tasks': 'tasks', '💻 Laptop': 'laptop', '🌤 Weather': 'weather',
+                   '💸 Expenses': 'expenses', '🏦 Balance': 'balance', '📰 Digest': 'digest'})
+
+class Text(str):
+    """A text reply that carries its own inline buttons."""
+    markup = None
 
 TOK = r'(\d{1,2})(?:[:.](\d{2}))? ?(am|pm)?'
 def _hm(h, mi, ap, guess=True):
@@ -1371,7 +1369,7 @@ def handle(text):
         dg = latest_digest(3)
         if not dg: return 'No digest email in the last 3 days.'
         send_digest(dg); return ''
-    m = re.match(r'^(?:expenses?|spending|spends|money|last month)\b\s*(.*)$', low)
+    m = re.match(r'^(?:expenses?|spending|spends|money(?=\s)|last month)\b\s*(.*)$', low)
     if m:
         return expenses_text(('last month ' if low.startswith('last month') else '') + m.group(1))
     # ---- notes ----
@@ -1423,6 +1421,7 @@ def handle(text):
         del data['lists'][m.group(1)]; save_data(); return f'Cleared {esc(m.group(1))}.'
     if low in ('weather', 'rain', 'temperature', 'temp'):
         return weather_pic()
+    if low == 'money': low = 'balance'
     m = re.match(r'^(?:balance|bank|bank balance)(?:\s+₹?\s*([\d,]+(?:\.\d+)?))?\s*$', low)
     if m:
         if m.group(1):
@@ -1432,9 +1431,11 @@ def handle(text):
         cfg = budget_cfg(); first = dt.date.today().replace(day=1)
         spent = sum(e['amt'] for e in spends(first, dt.date.today()))
         left = cfg['income'] - cfg['goal'] - spent
-        return (f"🏦 <b>₹{v:,.2f}</b> in bank\n"
-                + (f"💸 ₹{left:,.0f} left to spend this month" if left >= 0 else f"💸 ₹{-left:,.0f} over this month's ₹{cfg['income'] - cfg['goal']:,.0f}")
+        out = Text(f"₹{v:,.2f} in bank\n"
+                + (f"₹{left:,.0f} left to spend this month" if left >= 0 else f"₹{-left:,.0f} over this month's ₹{cfg['income'] - cfg['goal']:,.0f}")
                 + ('\n' + mab_line() if data.get('balance') else ''))
+        out.markup = {'inline_keyboard': [[{'text': 'Spending', 'callback_data': 'exp|'}, {'text': 'Last month', 'callback_data': 'exp|last month'}]]}
+        return out
     m = re.match(r'^(?:mab|avg balance|average balance)\s+(?:avg|now|is|current)\s+₹?\s*([\d,]+(?:\.\d+)?)\s*$', low)
     if m:
         # the bank app's "current month average" so far: counts the days before today
