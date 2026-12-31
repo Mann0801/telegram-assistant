@@ -55,9 +55,11 @@ urllib.request.urlopen = _urlopen_retry
 EMOJI = re.compile('[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]')
 
 def plain(t):
-    """A normal text message: no emoji, no bold/italic/quote boxes (HTML entities stay escaped)."""
+    """A clean message: no emoji, but bold/italic/code/quote formatting kept; markdown from the AI becomes HTML."""
     t = EMOJI.sub('', str(t or ''))
-    t = re.sub(r'</?(b|i|u|s|code|pre|blockquote)(\s[^>]*)?>', '', t)
+    t = re.sub(r'</?(u|s|pre)(\s[^>]*)?>', '', t)
+    t = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', t)
+    t = re.sub(r'(?m)^\s*[*-] +', '• ', t)
     t = re.sub(r'\*\*|__', '', t)
     t = re.sub(r'[ \t]+', ' ', t)
     t = re.sub(r' +([.,!?;:])', r'\1', t)
@@ -305,11 +307,11 @@ def parse_when(text, want_parts=False):
 # ---------------- replies ----------------
 def card(icon, title, sub='', body=(), foot=''):
     """One message 'card': bold title line, the content in a quote box, a small footer."""
-    out = esc(title) + (f' ({sub})' if sub else '')
+    out = f'<b>{esc(title)}</b>' + (f'  <i>{sub}</i>' if sub else '')
     if body:
-        out += '\n' + '\n'.join(body)
+        out += '\n<blockquote>' + '\n'.join(body) + '</blockquote>'
     if foot:
-        out += f'\n{foot}'
+        out += f'\n<i>{foot}</i>'
     return out
 
 def event_lines(day, now=None):
@@ -888,14 +890,12 @@ def rain_alert(now):
             return f'🌧 Rain likely {soon} ({p}%){till}. Take an umbrella if you\'re heading out.'
     return None
 
-HELP = ('Tap a button, or just type or say it:\n\n'
-        'add gym friday 6-8pm · move gym to 7pm · cancel gym\n'
-        'task assignment friday · done assignment\n'
-        'spent 100 chai (cash; Axis logs itself)\n'
-        'balance 5000 (set it) · mab · coach\n'
-        'note … · list groceries milk, eggs\n'
-        'digest · weather · send me dbms notes\n'
-        'undo')
+HELP = ('<b>Tap a button, or just type or say it</b>\n<blockquote>'
+        '<b>Calendar</b>  <code>add gym friday 6-8pm</code> · <code>move gym to 7pm</code> · <code>cancel gym</code>\n'
+        '<b>Tasks</b>  <code>task assignment friday</code> · <code>done assignment</code>\n'
+        '<b>Money</b>  <code>spent 100 chai</code> · <code>balance 5000</code> · <code>mab</code> · <code>coach</code>\n'
+        '<b>Notes</b>  <code>note …</code> · <code>list groceries milk, eggs</code>\n'
+        '<b>More</b>  <code>digest</code> · <code>weather</code> · <code>send me dbms notes</code> · <code>undo</code></blockquote>')
 
 # persistent button grid under the message box
 BUTTONS = [['Week', 'Tasks', 'Money', 'Laptop']]
@@ -1431,9 +1431,9 @@ def handle(text):
         cfg = budget_cfg(); first = dt.date.today().replace(day=1)
         spent = sum(e['amt'] for e in spends(first, dt.date.today()))
         left = cfg['income'] - cfg['goal'] - spent
-        out = Text(f"₹{v:,.2f} in bank\n"
-                + (f"₹{left:,.0f} left to spend this month" if left >= 0 else f"₹{-left:,.0f} over this month's ₹{cfg['income'] - cfg['goal']:,.0f}")
-                + ('\n' + mab_line() if data.get('balance') else ''))
+        out = Text(f"<b>₹{v:,.2f}</b>  in bank\n<blockquote>"
+                + (f"<b>₹{left:,.0f}</b> left to spend this month" if left >= 0 else f"<b>₹{-left:,.0f} over</b> this month's ₹{cfg['income'] - cfg['goal']:,.0f}")
+                + ('\n' + mab_line() if data.get('balance') else '') + '</blockquote>')
         out.markup = {'inline_keyboard': [[{'text': 'Spending', 'callback_data': 'exp|'}, {'text': 'Last month', 'callback_data': 'exp|last month'}]]}
         return out
     m = re.match(r'^(?:mab|avg balance|average balance)\s+(?:avg|now|is|current)\s+₹?\s*([\d,]+(?:\.\d+)?)\s*$', low)
@@ -1893,7 +1893,7 @@ def check_axis(announce=True):
             if announce and not first and tx['dir'] == 'out':
                 month = sum(e['amt'] for e in data['expenses'] if e.get('dir', 'out') == 'out' and e['cat'] != '-'
                             and e['date'][:7] == tx['date'][:7])
-                line = f"💸 <b>₹{tx['amt']:,.0f}</b> to {esc(who(tx))} · {tx['cat']}" + (f" · 🏦 ₹{bank_now():,.2f}" if bank_now() is not None else '')
+                line = f"<b>−₹{tx['amt']:,.0f}</b>  to {esc(who(tx))}\n<i>{tx['cat']}" + (f" · ₹{bank_now():,.0f} in bank" if bank_now() is not None else '') + "</i>"
                 try:
                     mb = mab_now()
                     if mb and mb['need'] > 0 and mb['now'] < mb['need']:
@@ -1905,7 +1905,7 @@ def check_axis(announce=True):
                 if mid: remember_alert(mid, tx['id'])
             elif announce and not first and tx['dir'] == 'in':
                 api('sendMessage', chat_id=owner(), parse_mode='HTML',
-                    text=f"💰 <b>+₹{tx['amt']:,.0f}</b> from {esc(who(tx))}" + (f" · 🏦 ₹{bank_now():,.2f}" if bank_now() is not None else ''))
+                    text=f"<b>+₹{tx['amt']:,.0f}</b>  from {esc(who(tx))}" + (f"\n<i>₹{bank_now():,.0f} in bank</i>" if bank_now() is not None else ''))
     finally:
         state['axis_seen'] = list(seen)[-500:]; save()
         try: M.logout()
