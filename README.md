@@ -32,6 +32,9 @@ Everything runs locally. The only outside services are Telegram (the chat), Goog
 | 📰 **Daily digest** | Forwards a digest email you send yourself every morning (e.g. a Hacker News digest) to Telegram as tidy, tap-to-expand stories. `digest` shows the latest one again. |
 | 🌤 **Weather** | Current weather plus today and tomorrow, and an umbrella warning in the morning summary. |
 | 🎙 **Voice notes** | Hold the mic and say anything. Transcribed on the laptop with Whisper, then handled like text. |
+| 🗣 **Laptop assistant** | If a voice assistant is running on the laptop and listening on `$XDG_RUNTIME_DIR/assistant.sock`, every voice note goes to it, and so do messages that start with "assistant" (and follow-ups within 3 minutes). Its answer comes back as a voice note. Without it, voice notes are handled by the bot as above. |
+| 📍 **Location** | Share your location (or live location) and it's saved for that assistant's maps and directions. |
+| 💬 **Plain messages** | Replies are plain text: no emoji, bold or quote boxes. The picture cards stay. |
 | 🤖 **Plain English** | Anything that isn't an exact command goes to a small local model (qwen2.5 3B via Ollama), which turns it into a command. "did someone pay me today", "move the movie to 8", "what is 15% of 2400". |
 | ☀️ **Daily** | Morning summary at 7:30 and a preview of tomorrow at 21:00. |
 | ↩️ **Undo** | `undo` reverses the last add, edit, cancel, task, expense or note. |

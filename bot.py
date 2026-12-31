@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Telegram assistant: Google Calendar + Google Tasks through GNOME's accounts (EDS).
 Only answers its owner (the first chat that messages it). Token: ~/.config/telegram-assistant/token"""
-import datetime as dt, html, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, socket
+import datetime as dt, html, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, socket, uuid
 import gi
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cards
@@ -52,7 +52,20 @@ def _urlopen_retry(*a, **k):
             time.sleep(1.5 * (n + 1))
 urllib.request.urlopen = _urlopen_retry
 
+EMOJI = re.compile('[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]')
+
+def plain(t):
+    """A normal text message: no emoji, no bold/italic/quote boxes (HTML entities stay escaped)."""
+    t = EMOJI.sub('', str(t or ''))
+    t = re.sub(r'</?(b|i|u|s|code|pre|blockquote)(\s[^>]*)?>', '', t)
+    t = re.sub(r'\*\*|__', '', t)
+    t = re.sub(r'[ \t]+', ' ', t)
+    t = re.sub(r' +([.,!?;:])', r'\1', t)
+    return '\n'.join(l.strip() for l in t.split('\n')).strip()
+
 def api(method, **params):
+    for k in ('text', 'caption'):
+        if isinstance(params.get(k), str): params[k] = plain(params[k])
     data = urllib.parse.urlencode({k: (json.dumps(v) if isinstance(v, (list, dict)) else v)
                                    for k, v in params.items()}).encode()
     with urllib.request.urlopen(API + method, data, timeout=70) as r:
@@ -65,7 +78,7 @@ class Pic:
 
 def send_photo(png, caption='', markup=None):
     boundary = '----tgbot' + os.urandom(8).hex(); parts = []
-    fields = [('chat_id', str(owner())), ('caption', caption), ('parse_mode', 'HTML')]
+    fields = [('chat_id', str(owner())), ('caption', plain(caption)), ('parse_mode', 'HTML')]
     if markup: fields.append(('reply_markup', json.dumps(markup)))
     for k, v in fields:
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
@@ -99,8 +112,11 @@ try:
     state = json.load(open(STATE_F))
 except Exception:
     pass
+_save_lock = threading.Lock()
 def save():
-    json.dump(state, open(STATE_F, 'w'))
+    with _save_lock:      # the Jarvis thread saves too
+        with open(STATE_F + '.tmp', 'w') as f: json.dump(state, f)
+        os.replace(STATE_F + '.tmp', STATE_F)
 
 DATA_F = os.path.join(CONF, 'data.json')
 data = {'notes': [], 'lists': {}, 'attendance': {}, 'expenses': [], 'reminders': []}
@@ -289,11 +305,11 @@ def parse_when(text, want_parts=False):
 # ---------------- replies ----------------
 def card(icon, title, sub='', body=(), foot=''):
     """One message 'card': bold title line, the content in a quote box, a small footer."""
-    out = f'{icon} <b>{esc(title.upper())}</b>' + (f'   <i>{sub}</i>' if sub else '')
+    out = esc(title) + (f' ({sub})' if sub else '')
     if body:
-        out += '\n<blockquote>' + '\n'.join(body) + '</blockquote>'
+        out += '\n' + '\n'.join(body)
     if foot:
-        out += f'\n<i>{foot}</i>'
+        out += f'\n{foot}'
     return out
 
 def event_lines(day, now=None):
@@ -1082,7 +1098,7 @@ def human(n):
 def send_document(path, caption=''):
     boundary = '----tgbot' + os.urandom(8).hex()
     parts = []
-    for k, v in (('chat_id', str(owner())), ('caption', caption), ('parse_mode', 'HTML')):
+    for k, v in (('chat_id', str(owner())), ('caption', plain(caption)), ('parse_mode', 'HTML')):
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
     fname = os.path.basename(path).replace('"', '')
     parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{fname}"\r\n'
@@ -1522,6 +1538,27 @@ def coach_nudge(today=None):
 BEAT_URL_F = os.path.expanduser('~/.config/status/beat_url')
 BEAT_KEY_F = os.path.expanduser('~/.config/status/beat_key')
 
+OLA_KEY_F = os.path.expanduser('~/.config/ridecompare/olamaps.key')
+_ola = {}
+
+def ola_probe():
+    """One Ola Maps place search, like RideCompare's. The status page can't reach Ola itself, so the laptop does."""
+    t0 = time.time()
+    try:
+        key = open(OLA_KEY_F).read().strip()
+        url = ('https://api.olamaps.io/places/v1/autocomplete?input=MG%20Road&location=12.9716,77.5946&api_key=' + key)
+        req = urllib.request.Request(url, headers={'X-Request-Id': str(uuid.uuid4()), 'user-agent': 'status-check'})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            n = len(json.load(r).get('predictions') or [])
+        ok, detail = n > 0, (f'search ok, {n} results' if n else 'answered, but found nothing')
+    except urllib.error.HTTPError as e:
+        ok = False
+        detail = {401: 'key rejected (401)', 403: 'key rejected (403)', 429: 'limit reached (429)'}.get(e.code, f'answered {e.code}')
+        detail += ': RideCompare search is on backups'
+    except Exception as e:
+        ok, detail = False, f"couldn't reach Ola: {str(e)[:60]}"
+    return {'ok': ok, 'detail': detail, 'ms': int((time.time() - t0) * 1000), 'at': int(time.time())}
+
 def heartbeat_loop():
     if not (os.path.exists(BEAT_KEY_F) and os.path.exists(BEAT_URL_F)): return
     key = open(BEAT_KEY_F).read().strip(); STATUS_URL = open(BEAT_URL_F).read().strip()
@@ -1537,6 +1574,10 @@ def heartbeat_loop():
                 except OSError: pass
             up = float(open('/proc/uptime').read().split()[0])
             info['laptop up'] = f'{up / 3600:.0f} h' if up >= 3600 else f'{up / 60:.0f} min'
+            # Ola Maps every ~30 minutes (about 1,500 requests a month)
+            if os.path.exists(OLA_KEY_F) and time.time() - _ola.get('at', 0) > 1740:
+                _ola.update(ola_probe())
+            if _ola: info['_ola'] = dict(_ola)
             req = urllib.request.Request(STATUS_URL, json.dumps(info).encode(),
                                          {'authorization': f'Bearer {key}', 'content-type': 'application/json',
                                           'user-agent': 'telegram-assistant-heartbeat'})
@@ -1641,6 +1682,80 @@ def transcribe(f):
         return out.get('text', '')
     finally:
         try: os.remove(tmp)
+        except OSError: pass
+
+# ---------------- Jarvis (the voice assistant on the laptop) from the phone ----------------
+RUNTIME = os.environ.get('XDG_RUNTIME_DIR', '/tmp')
+JARVIS_SOCK = os.path.join(RUNTIME, 'assistant.sock')
+JARVIS_DIR = os.path.join(RUNTIME, 'assistant-remote')
+JARVIS_RE = re.compile(r'^\s*(?:hey|ok|okay|yo|hi)?[\s,]*(?:jarvis|assistant)\b[\s,.:!?-]*', re.I)
+JARVIS_FOLLOW = 180      # messages this soon after Jarvis answered go back to Jarvis
+# ...except the bot's own buttons and commands, which always stay with the bot
+BOT_CMD_RE = re.compile(r'^/|^(spent|paid|task|done|note|notes|delnote|list|lists|got|bought|clear|balance|bank|budget|mab|'
+                        r'expenses?|spending|digest|undo|week|today|tomorrow|next|tasks|coach|received|rename|cancel)\b', re.I)
+
+def for_jarvis(msg, text, was_voice):
+    # (BUTTON_CMD is defined further down; this only runs once the bot is going)
+    """The request for Jarvis in this message, or None if it's for the bot."""
+    m = JARVIS_RE.match(text)
+    if m: return text[m.end():].strip() or 'hello'
+    if was_voice and os.path.exists(JARVIS_SOCK): return text     # every voice note goes to Jarvis (the bot if Jarvis is off)
+    rep_id = (msg.get('reply_to_message') or {}).get('message_id')
+    if rep_id and rep_id in state.get('jarvis_msgs', []): return text
+    if time.time() - state.get('jarvis_at', 0) < JARVIS_FOLLOW:
+        if was_voice or not (text.strip() in BUTTON_CMD or BOT_CMD_RE.match(text.strip())): return text
+    return None
+
+def send_voice(path, caption):
+    bnd = uuid.uuid4().hex
+    parts = b''
+    for k, v in (('chat_id', str(owner())), ('caption', plain(caption)[:1000]), ('reply_markup', json.dumps(KEYBOARD))):
+        parts += f'--{bnd}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+    parts += (f'--{bnd}\r\nContent-Disposition: form-data; name="voice"; filename="assistant.ogg"\r\n'
+              f'Content-Type: audio/ogg\r\n\r\n').encode() + open(path, 'rb').read() + f'\r\n--{bnd}--\r\n'.encode()
+    req = urllib.request.Request(API + 'sendVoice', parts, {'Content-Type': f'multipart/form-data; boundary={bnd}'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r).get('result', {}).get('message_id')
+
+def ask_jarvis(text):
+    """Hand the request to Jarvis on the laptop and send back its answer as a voice note (runs in a thread)."""
+    rid = uuid.uuid4().hex[:12]
+    out = os.path.join(JARVIS_DIR, rid + '.json')
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.sendto(f'remote:{rid}:{text}'.encode()[:8000], JARVIS_SOCK); s.close()
+    except OSError:
+        send("🤖 The laptop assistant isn't running right now."); return
+    deadline = time.time() + 300
+    while not os.path.exists(out):
+        if time.time() > deadline:
+            send("🤖 The laptop assistant didn't answer in time."); return
+        try: api('sendChatAction', chat_id=owner(), action='record_voice')
+        except Exception: pass
+        for _ in range(5):
+            if os.path.exists(out): break
+            time.sleep(1)
+    try:
+        res = json.load(open(out))
+    except Exception:
+        res = {}
+    say = res.get('say') or 'Something went wrong on my end.'
+    mid = None
+    try:
+        if res.get('voice') and os.path.exists(res['voice']):
+            mid = send_voice(res['voice'], say)
+    except Exception as e:
+        log('jarvis voice send failed', e)
+    if not mid:
+        try:
+            mid = api('sendMessage', chat_id=owner(), text=f'🤖 {say}', reply_markup=json.dumps(KEYBOARD)).get('result', {}).get('message_id')
+        except Exception as e:
+            log('jarvis send failed', e)
+    if mid:
+        state['jarvis_msgs'] = (state.get('jarvis_msgs', []) + [mid])[-50:]
+    state['jarvis_at'] = time.time(); save()
+    for f in (out, res.get('voice') or ''):
+        try: os.remove(f)
         except OSError: pass
 
 # ---------------- Axis Bank alert emails -> expenses (via the laptop's Google account) ----------------
@@ -2050,6 +2165,27 @@ def ask_ai(text, sent=None):
             pass
     return '🤖 ' + esc(str(out.get('reply') or "Didn't get that. Send help to see what I can do."))
 
+WHERE = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'assistant-where.json')
+
+
+def where_update(msg, quiet=False):
+    """A location (or live-location update) he shared: Jarvis's maps start from here."""
+    loc = msg['location']
+    try:
+        with open(WHERE) as f: w = json.load(f)
+    except (OSError, ValueError): w = {}
+    live = loc.get('live_period') or 0
+    sent = msg.get('date', time.time())
+    w['phone'] = {'lat': float(loc['latitude']), 'lon': float(loc['longitude']), 'acc': int(loc.get('horizontal_accuracy') or 0),
+                  'at': time.time(), 'live_until': (sent + live) if live else 0}
+    tmp = WHERE + '.tmp'
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f: json.dump(w, f)
+    os.replace(tmp, WHERE)
+    if not quiet:
+        send('📍 Got your live location: the assistant will use it for maps and directions while you share it.' if live
+             else '📍 Got it: the assistant will use this location for the next 30 minutes. Share your <b>live</b> location to keep it updated.')
+
+
 def main():
     try:
         log('categories folded', migrate_cats())
@@ -2068,7 +2204,7 @@ def main():
     log('running')
     while True:
         try:
-            r = api('getUpdates', offset=offset, timeout=50, allowed_updates=['message', 'callback_query'])
+            r = api('getUpdates', offset=offset, timeout=50, allowed_updates=['message', 'edited_message', 'callback_query'])
         except Exception as e:
             log('poll error', e); time.sleep(10); continue
         for u in r.get('result', []):
@@ -2081,11 +2217,18 @@ def main():
                     except Exception as e:
                         log('callback error', e)
                 continue
+            if u.get('edited_message'):        # live location updates arrive as edits
+                em = u['edited_message']
+                if em.get('location') and em.get('chat', {}).get('id') == owner(): where_update(em, quiet=True)
+                continue
             msg = u.get('message') or {}
             chat, text = msg.get('chat', {}).get('id'), msg.get('text')
+            if msg.get('location') and chat == owner():
+                where_update(msg); continue
             if not chat:
                 continue
             vm = msg.get('voice') or msg.get('video_note') or msg.get('audio')
+            was_voice = bool(not text and vm)
             if not text and vm and chat == owner():
                 try:
                     text = transcribe(vm)
@@ -2107,6 +2250,9 @@ def main():
                 log('owner set')
             if chat != owner():
                 api('sendMessage', chat_id=chat, text='This is a private bot.'); continue
+            jt = for_jarvis(msg, text, was_voice)
+            if jt:
+                threading.Thread(target=ask_jarvis, args=(jt,), daemon=True).start(); continue
             fe = for_target(msg, text)
             if fe:
                 send(set_for(fe, text)); continue
