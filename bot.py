@@ -355,7 +355,7 @@ def ev_blocks(day, now=None):
 def day_pic(d0, evs, label, icon='today', extra=(), foot=''):
     day = [e for e in evs if e[0] < d0 + dt.timedelta(days=1) and e[1] > d0]
     blocks = ev_blocks(day) or [{'t': 'text', 'text': 'Nothing planned ✨', 'dim': True}]
-    n = len([e for e in day if not e[2]])
+    n = len(day)
     cap = f'{label} · {d0:%a %d %b} · ' + (f'{n} event' + ('s' if n != 1 else '') if day else 'free')
     return Pic({'icon': icon, 'title': label, 'sub': d0.strftime('%d %B' if label == d0.strftime('%A') else '%A, %d %B'), 'blocks': blocks + list(extra), 'foot': foot}, esc(cap))
 
@@ -1556,8 +1556,8 @@ def ola_probe():
         ok = False
         detail = {401: 'key rejected (401)', 403: 'key rejected (403)', 429: 'limit reached (429)'}.get(e.code, f'answered {e.code}')
         detail += ': RideCompare search is on backups'
-    except Exception as e:
-        ok, detail = False, f"couldn't reach Ola: {str(e)[:60]}"
+    except Exception:
+        return None                                  # the laptop's own internet blipped: not Ola's fault, check again soon
     return {'ok': ok, 'detail': detail, 'ms': int((time.time() - t0) * 1000), 'at': int(time.time())}
 
 def heartbeat_loop():
@@ -1577,8 +1577,10 @@ def heartbeat_loop():
             info['laptop up'] = f'{up / 3600:.0f} h' if up >= 3600 else f'{up / 60:.0f} min'
             # Ola Maps every ~30 minutes (about 1,500 requests a month)
             if os.path.exists(OLA_KEY_F) and time.time() - _ola.get('at', 0) > 1740:
-                _ola.update(ola_probe())
-            if _ola: info['_ola'] = dict(_ola)
+                r = ola_probe()
+                if r: _ola.update(r)
+                else: _ola['at'] = time.time() - 1500    # retry in ~4 minutes
+            if 'ok' in _ola: info['_ola'] = dict(_ola)
             req = urllib.request.Request(STATUS_URL, json.dumps(info).encode(),
                                          {'authorization': f'Bearer {key}', 'content-type': 'application/json',
                                           'user-agent': 'telegram-assistant-heartbeat'})
@@ -2272,6 +2274,8 @@ def main():
                          else f'Something went wrong: {esc(str(e))}')
             finally:
                 SENT_AT = None
+            if late and isinstance(reply, str) and reply.startswith(("Didn't get that", '🤖 Didn')):
+                log('skipping a late reply it could not understand:', text[:40]); reply = None
             if late and isinstance(reply, Pic):
                 reply.caption = f'<i>↪ your {sent:%H:%M} message: “{esc(text[:60])}”</i>\n' + reply.caption
             elif late and reply:
